@@ -41,6 +41,7 @@ DSH 原生的删除是直接移除会话目录，误删无法找回。这个插�
 | POST | `/__dsh-session-trash/delete` | `{ sessionIds: [...] }` 会话 → 回收站 |
 | POST | `/__dsh-session-trash/restore` | `{ trashIds: [...] }` 回收站 → 原位 |
 | POST | `/__dsh-session-trash/purge` | `{ trashIds: [...] }` 彻底删除 |
+| POST | `/__dsh-session-trash/empty` | 清空回收站（服务端重新读目录，删掉此刻存在的全部条目） |
 | POST | `/__dsh-session-trash/sweep` | 立即清理超过保留期的条目 |
 
 ## 删除流程

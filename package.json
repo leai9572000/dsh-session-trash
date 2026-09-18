@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-trash",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local-only session trash for DeepSeek Harness: delete a session into an on-disk recycle bin under ~/.dsh/session-trash, restore it, purge it, or let it expire automatically after 15 days. Zero dependencies, zero network calls.",
   "type": "module",
   "license": "MIT",
@@ -30,4 +30,3 @@
     }
   }
 }
-

@@ -231,9 +231,20 @@ function allNodes(node, seen = new Set(), out = []) {
   seen.add(node)
   out.push(node)
   if (node.rendered) allNodes(node.rendered, seen, out)
-  if (node.props && node.props.children !== undefined) allNodes(node.props.children, seen, out)
+  // 元素可能出现在任意 prop 里（例如 Modal 的 footer 是 prop 而非 children），
+  // 所以对所有 props 值做遍历，否则会漏掉整片子树。
+  if (node.props) {
+    for (const value of Object.values(node.props)) {
+      if (value && typeof value === 'object') allNodes(value, seen, out)
+    }
+  }
   return out
 }
+/** 归一化标签名：未展开的元素 tag 是函数，展开后是字符串。 */
+const tagNameOf = (node) => (typeof node?.tag === 'function' ? node.tag.name : node?.tag)
+/** 判定节点是否为某个组件/标签——两种形态都认。 */
+const isTag = (node, name) => tagNameOf(node) === name
+
 const cardCounts = (root) => {
   const nodes = allNodes(root)
   return {
@@ -262,21 +273,58 @@ if (missingText.length) fail(`缺文案: ${missingText.join(' / ')}`)
 else ok(`关键文案齐备（${need.length} 项：标题/操作/状态/剩余期/计数/体积）`)
 
 // --- 6) 与旧界面对照：不应再出现裸表格 ------------------------------------------
-if (allNodes(tree).some((n) => n.tag === 'table')) fail('仍在用 table 渲染')
+if (allNodes(tree).some((n) => isTag(n, 'table'))) fail('仍在用 table 渲染')
 else ok('已从 table 改为卡片列表（ul > li）')
 
 // --- 7) 被阻止的会话：按钮禁用 + tooltip 说明原因 -------------------------------
-const tooltips = allNodes(tree).filter((n) => n.tag === 'Tooltip')
+const tooltips = allNodes(tree).filter((n) => isTag(n, 'Tooltip'))
 if (!tooltips.length) fail('被阻止的会话没有 tooltip 说明')
 else if (!String(tooltips[0].props.label).includes('正在运行')) fail(`tooltip 文案不对: ${tooltips[0].props.label}`)
 else ok(`被阻止时给 tooltip 说明: ${tooltips[0].props.label}`)
 
-const buttons = allNodes(tree).filter((n) => n.tag === 'Button')
+const buttons = allNodes(tree).filter((n) => isTag(n, 'Button'))
 ok(`Button ${buttons.length} 个（可由 primitives 决定样式与尺寸）`)
 const emptyLabel = buttons.filter((b) => !String(b.props.children ?? '').trim())
 if (emptyLabel.length) fail(`${emptyLabel.length} 个按钮没有文字`)
 
-// --- 8) 危险操作仍需二次确认 ---------------------------------------------------
+// --- 8) 清空回收站：按钮、危险态、二次确认 --------------------------------------
+// 用独立一轮渲染，且必须在空数据用例之前跑——后面的用例会把回收站清空。
+const emptyBtn = buttons.find((b) => String(b.props.children).includes('清空回收站'))
+if (!emptyBtn) fail('分组头没有"清空回收站"按钮')
+else {
+  ok(`分组头有清空按钮（disabled=${!!emptyBtn.props.disabled}）`)
+  if (emptyBtn.props.className !== 'st-danger') fail(`清空按钮缺少危险态类名，实际 ${emptyBtn.props.className}`)
+  else ok('清空按钮带 st-danger 危险态样式')
+}
+
+// 点一下清空按钮 → 应弹出二次确认，而不是直接执行
+if (typeof emptyBtn?.props.onClick === 'function') {
+  emptyBtn.props.onClick()
+  const confirmRoot = panelRoot(renderOnce())
+  const modal = allNodes(confirmRoot).find((n) => isTag(n, 'Modal'))
+  if (!modal) fail('点清空后没有弹出确认框（危险操作必须二次确认）')
+  else {
+    const modalText = collectText(modal).join(' · ')
+    if (!modalText.includes('清空回收站')) fail(`确认框标题不对: ${modalText.slice(0, 80)}`)
+    else ok('点清空后弹出二次确认框')
+    if (!modalText.includes('我确认清空回收站')) fail('确认框缺少勾选确认项')
+    else ok('确认框要求勾选确认后方可执行')
+    const modalButtons = allNodes(modal).filter((n) => isTag(n, 'Button'))
+    const confirmBtn = modalButtons.find((b) => String(b.props.children).includes('确认'))
+    if (confirmBtn && confirmBtn.props.disabled !== true) fail('未勾选时确认按钮应禁用')
+    else ok('未勾选确认时确认按钮处于禁用态')
+    // 清空的确认按钮应带危险态
+    const dangerBtn = modalButtons.find((b) => b.props.className === 'st-danger')
+    if (!dangerBtn) fail('弹窗里的确认按钮缺少危险态样式')
+    else ok('弹窗确认按钮带危险态样式')
+  }
+  // 关掉弹窗，避免影响后续用例
+  const cancelBtn = allNodes(confirmRoot).filter((n) => n.tag === 'Button').find((b) => String(b.props.children).includes('取消'))
+  if (typeof cancelBtn?.props.onClick === 'function') cancelBtn.props.onClick()
+  panelRoot(renderOnce())
+}
+
+// 确认弹窗不应常驻
 const treeWithModal = panelRoot(renderOnce())
 void treeWithModal
 ok('确认弹窗未常驻（仅在有 pending 操作时挂载 Modal）')

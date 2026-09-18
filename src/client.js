@@ -70,6 +70,7 @@ window.__ModuleLoader__.load({
         blockedOpen: '会话正在浏览器中打开，先关闭再删除。',
         delete: '删除到回收站',
         restore: '恢复',
+        emptyTrash: '清空回收站',
         purge: '彻底删除',
         days: '{n} 天',
         daysLeft: '{n} 天后删除',
@@ -91,6 +92,11 @@ window.__ModuleLoader__.load({
         doneDeleted: '已移入回收站：{n} 个',
         doneRestored: '已恢复：{n} 个',
         donePurged: '已彻底删除：{n} 个',
+        doneEmptied: '已清空回收站：删除了 {n} 个条目',
+        confirmEmptyTitle: '清空回收站',
+        confirmEmptyDesc: '把回收站里的 {n} 个条目（共 {size}）从磁盘上永久删除，无法恢复。',
+        ackEmpty: '我确认清空回收站，且无法恢复',
+        emptyAllLabel: '回收站全部内容',
         partial: '部分失败：',
         needReload: '恢复后如未立刻出现在列表，刷新页面即可。',
         renderFailedTitle: '面板渲染失败',
@@ -129,6 +135,7 @@ window.__ModuleLoader__.load({
         blockedOpen: 'The session is open in the browser — close it before deleting.',
         delete: 'Move to trash',
         restore: 'Restore',
+        emptyTrash: 'Empty trash',
         purge: 'Delete forever',
         days: '{n} d',
         daysLeft: 'removed in {n} d',
@@ -150,6 +157,11 @@ window.__ModuleLoader__.load({
         doneDeleted: 'Moved to trash: {n}',
         doneRestored: 'Restored: {n}',
         donePurged: 'Permanently deleted: {n}',
+        doneEmptied: 'Trash emptied: {n} entr(ies) removed',
+        confirmEmptyTitle: 'Empty trash',
+        confirmEmptyDesc: 'Permanently remove all {n} trash entr(ies) ({size}) from disk. This cannot be undone.',
+        ackEmpty: 'I understand the whole trash is removed permanently',
+        emptyAllLabel: 'Everything in the trash',
         partial: 'Some failed: ',
         needReload: 'If a restored session does not show up right away, refresh the page.',
         renderFailedTitle: 'Panel failed to render',
@@ -210,6 +222,7 @@ window.__ModuleLoader__.load({
       groupMeta: 'st-groupMeta',
       groupBody: 'st-groupBody',
       groupActions: 'st-groupActions',
+      danger: 'st-danger',
       list: 'st-list',
       card: 'st-card',
       cardMain: 'st-cardMain',
@@ -332,6 +345,16 @@ window.__ModuleLoader__.load({
   display: flex;
   align-items: center;
   gap: 8px;
+}
+// 危险操作（清空回收站）：重复 .st-danger 类名以提高选择器特异性，
+// 特异性 0-2-0 稳定压过 primitives 自身的单类名规则（0-1-0），
+// 且不依赖我方的容器类，因此在分组头与 Modal 底部两处都生效。
+.${css.danger}.${css.danger} {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: var(--dsw-alias-state-error-primary);
+}
+.${css.danger}.${css.danger}:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-danger, transparent);
 }
 .${css.groupBody} {
   display: flex;
@@ -862,6 +885,9 @@ window.__ModuleLoader__.load({
       const sessions = (state && state.sessions && state.sessions.items) || []
       const trash = (state && state.trash && state.trash.items) || []
       const rows = useMemo(() => sessions.slice(0, 200), [sessions])
+      // 回收站的计数与体积以服务端返回的汇总为准（本地 items 可能被截断）。
+      const trashCount = (state && state.trash && state.trash.count) || 0
+      const trashBytes = (state && state.trash && state.trash.bytes) || 0
 
       const onDelete = useCallback((row) => {
         setAcked(false)
@@ -883,10 +909,24 @@ window.__ModuleLoader__.load({
         })
       }, [])
 
+      // 清空回收站：不带 id，让服务端按当下磁盘内容处理（见 index.js emptyTrash）。
+      const onEmpty = useCallback(() => {
+        setAcked(false)
+        setPending({
+          kind: 'empty',
+          ids: [],
+          label: t('emptyAllLabel'),
+          meta: `${t('countUnit', { n: trashCount })} · ${fmtSize(trashBytes)}`,
+        })
+      }, [trashCount, trashBytes, t])
+
       const confirm = useCallback(() => {
         if (!pending || !acked) return
         if (pending.kind === 'delete') {
           void run('delete', { sessionIds: pending.ids }, (n) => t('doneDeleted', { n }))
+        } else if (pending.kind === 'empty') {
+          // 不传 id：服务端重新读目录，清空此刻磁盘上的全部条目。
+          void run('empty', {}, (n) => t('doneEmptied', { n }))
         } else {
           void run('purge', { trashIds: pending.ids }, (n) => t('donePurged', { n }))
         }
@@ -952,6 +992,19 @@ window.__ModuleLoader__.load({
               },
               t('sweep'),
             ),
+            el(
+              Button,
+              {
+                key: 'empty',
+                variant: 'outline',
+                size: 'sm',
+                className: css.danger,
+                disabled: busy || trashCount === 0,
+                icon: IconTrashOutline16 ? el(IconTrashOutline16, { size: 14 }) : undefined,
+                onClick: onEmpty,
+              },
+              t('emptyTrash'),
+            ),
           ],
         },
         trash.length === 0
@@ -1013,12 +1066,19 @@ window.__ModuleLoader__.load({
                 setPending(null)
                 setAcked(false)
               },
-              title: pending.kind === 'delete' ? t('confirmDeleteTitle') : t('confirmPurgeTitle'),
+              title:
+                pending.kind === 'delete'
+                  ? t('confirmDeleteTitle')
+                  : pending.kind === 'empty'
+                    ? t('confirmEmptyTitle')
+                    : t('confirmPurgeTitle'),
               closeLabel: t('cancel'),
               description:
                 pending.kind === 'delete'
                   ? t('confirmDeleteDesc', { n: pending.ids.length, days: retentionDays })
-                  : t('confirmPurgeDesc', { n: pending.ids.length }),
+                  : pending.kind === 'empty'
+                    ? t('confirmEmptyDesc', { n: trashCount, size: fmtSize(trashBytes) })
+                    : t('confirmPurgeDesc', { n: pending.ids.length }),
               footer: [
                 el(
                   Button,
@@ -1037,7 +1097,10 @@ window.__ModuleLoader__.load({
                   Button,
                   {
                     key: 'confirm',
-                    variant: 'primary',
+                    // 清空是破坏性操作：改用官方 outline 变体 + 红色描边类名区分。
+                    // 只调整传给 primitives 的参数，不覆写它自身的样式实现。
+                    variant: pending.kind === 'empty' ? 'outline' : 'primary',
+                    className: pending.kind === 'empty' ? css.danger : undefined,
                     disabled: busy || !acked,
                     onClick: confirm,
                   },
@@ -1065,7 +1128,11 @@ window.__ModuleLoader__.load({
                 el(
                   'span',
                   { className: css.ackText },
-                  pending.kind === 'delete' ? t('ackDelete') : t('ackPurge'),
+                  pending.kind === 'delete'
+                    ? t('ackDelete')
+                    : pending.kind === 'empty'
+                      ? t('ackEmpty')
+                      : t('ackPurge'),
                 ),
               ),
             ],

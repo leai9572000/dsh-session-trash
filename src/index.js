@@ -7,6 +7,7 @@
 //   POST /__dsh-session-trash/delete   { sessionIds: [...] }  会话 → 回收站
 //   POST /__dsh-session-trash/restore  { trashIds: [...] }    回收站 → 原位
 //   POST /__dsh-session-trash/purge    { trashIds: [...] }    彻底删除
+//   POST /__dsh-session-trash/empty    清空回收站（以服务端当下内容为准）
 //   POST /__dsh-session-trash/sweep    立即清理超过保留期的条目
 //
 // 删除步骤（顺序是刻意的，和官方存储服务保持内存/磁盘一致）：
@@ -562,6 +563,31 @@ function sweepExpired(ctx) {
   return purged
 }
 
+/**
+ * 清空回收站：删除当下磁盘上实际存在的全部条目。
+ *
+ * 为什么不复用 purge：purge 收的是客户端传来的 id 列表，而"清空"应当是针对
+ * 服务端此刻的真实内容。若另一个标签页刚删了会话，客户端缓存里没有它，
+ * 用 purge 会漏掉那一个。这里直接重新读目录，和用户的"清空"意图一致。
+ *
+ * 单个条目失败不中断整体，逐条返回结果，与 purge 的形状保持一致。
+ * @param {object} ctx - 插件上下文。
+ * @returns {Array<object>} 每条目的删除结果。
+ */
+function emptyTrash(ctx) {
+  const results = []
+  for (const entry of readTrashEntries()) {
+    try {
+      results.push({ ok: true, ...purgeEntry(ctx, entry.trashId) })
+    } catch (error) {
+      results.push({ trashId: entry.trashId, ok: false, error: error && error.message ? error.message : String(error) })
+    }
+  }
+  const removed = results.filter((item) => item.ok).length
+  if (results.length > 0) log(ctx, `[session-trash] 清空回收站：删除了 ${removed} 个条目`)
+  return results
+}
+
 // --- 插件入口 ----------------------------------------------------------------
 
 export function apply(ctx) {
@@ -674,6 +700,12 @@ export function apply(ctx) {
         }
         return { ok: true, results }
       }),
+    })
+
+    host.register({
+      kind: 'exact',
+      path: `${ROUTE_PREFIX}/empty`,
+      handler: makePost(async () => ({ ok: true, results: emptyTrash(ctx) })),
     })
 
     host.register({
