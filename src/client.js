@@ -2,19 +2,34 @@
 //
 // 打包格式（client-modules 协议）：经典脚本，通过 window.__ModuleLoader__.load({id, factory})
 // 注册工厂；factory 拿到 require 并返回插件导出。id 必须等于包名。
+// 本文件必须是自包含的单个脚本（没有打包步骤），所以样式层直接内联在下方。
 // 只用 React.createElement，不引入任何外部资源，也不访问任何外部域名：
 // 所有请求都是本机同源相对路径 /__dsh-session-trash/*。
 //
 // 界面位置：设置 → 「会话与回收站」（settings.section，官方支持的入口）。
+// 视觉规范对齐内置设置页：卡片分组 + 官方 Button/Modal/Tooltip/StateDot，
+// 颜色只取 --dsw-* 设计变量，跟随主题与明暗切换。
 // 不往侧栏会话行菜单里注入 DOM —— 那是官方 API 的缺口，靠 MutationObserver 打补丁既脆又危险。
 
 window.__ModuleLoader__.load({
   id: 'dsh-session-trash',
   factory: (require) => {
     const React = require('react')
-    const { useCallback, useEffect, useState } = React
+    const { useCallback, useEffect, useMemo, useState } = React
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
+
+    // 只引用 primitives 实际导出的成员；缺失时下方一律做了空值兜底，
+    // 避免某个图标没导出就整块面板白屏。
     const Modal = primitives.Modal
+    const Button = primitives.Button
+    const Tooltip = primitives.Tooltip
+    const StateDot = primitives.StateDot
+    const IconTrashOutline16 = primitives.IconTrashOutline16
+    const IconCheckOutline16 = primitives.IconCheckOutline16
+    const IconWarningOutline16 = primitives.IconWarningOutline16
+    const IconRefreshOutline14 = primitives.IconRefreshOutline14
+    // 没有专门的"恢复"图标，用回退箭头语义的 IconRefreshOutline14 代替。
+    const IconRestore = IconRefreshOutline14
 
     const NS = 'session-trash'
     const ROUTE = '/__dsh-session-trash'
@@ -25,32 +40,40 @@ window.__ModuleLoader__.load({
       zh: {
         nav: '会话与回收站',
         title: '会话与回收站',
-        intro: '删除的会话会移到本机回收站（{root}），保留 {days} 天，之后自动彻底删除。删除不联网，全部在本机完成。',
+        intro: '删除的会话会先移到本机回收站，保留 {days} 天后自动彻底删除。全过程在本机完成，不联网。',
+        trashRoot: '回收站位置',
+        sweepInterval: '每 {hours} 小时自动巡检一次',
         refresh: '刷新',
         sweep: '清理过期条目',
         loading: '读取中…',
         error: '出错了：{error}',
-        sessionsTitle: '会话（{total} 个，可删除 {deletable} 个）',
-        trashTitle: '回收站（{count} 个，{size}）',
-        trashEmpty: '回收站是空的。',
-        colSession: '会话',
-        colWorkspace: '工作区',
-        colFlags: '状态',
-        colTime: '时间',
+        sessionsTitle: '会话',
+        trashTitle: '回收站',
+        countUnit: '{n} 个',
+        deletableHint: '可删除 {n} 个',
+        totalSize: '占用 {size}',
+        trashEmptyTitle: '回收站是空的',
+        trashEmptyBody: '删除的会话会出现在这里，保留期内随时可以恢复。',
+        sessionsEmptyTitle: '还没有会话',
+        sessionsEmptyBody: '新建会话后会显示在这里。',
         labelCreated: '创建',
-        labelUpdated: '最近',
-        colActions: '操作',
-        colDeleted: '删除时间',
-        colRemain: '剩余',
+        labelUpdated: '最近更新',
+        labelDeleted: '删除于',
+        labelRemain: '剩余',
         untitled: '未命名会话',
+        untitledTrash: '已删除的会话',
         flagRunning: '运行中',
         flagOpen: '打开中',
         flagOk: '可删除',
         flagBroken: '条目异常',
+        blockedRunning: '会话正在运行，先停止再删除。',
+        blockedOpen: '会话正在浏览器中打开，先关闭再删除。',
         delete: '删除到回收站',
         restore: '恢复',
         purge: '彻底删除',
         days: '{n} 天',
+        daysLeft: '{n} 天后删除',
+        expiring: '即将过期',
         justNow: '刚刚',
         minutesAgo: '{n} 分钟前',
         hoursAgo: '{n} 小时前',
@@ -58,7 +81,7 @@ window.__ModuleLoader__.load({
         confirmDeleteTitle: '删除会话',
         confirmDeleteDesc: '把 {n} 个会话移进本机回收站，{days} 天内都可以恢复；超过保留期会自动彻底删除。',
         confirmPurgeTitle: '彻底删除',
-        confirmPurgeDesc: '把回收站里的 {n} 个条目从磁盘上永久删除，**无法恢复**。',
+        confirmPurgeDesc: '把回收站里的 {n} 个条目从磁盘上永久删除，无法恢复。',
         ackDelete: '我确认把这些会话移入回收站',
         ackPurge: '我确认永久删除，且无法恢复',
         cancel: '取消',
@@ -70,36 +93,46 @@ window.__ModuleLoader__.load({
         donePurged: '已彻底删除：{n} 个',
         partial: '部分失败：',
         needReload: '恢复后如未立刻出现在列表，刷新页面即可。',
+        renderFailedTitle: '面板渲染失败',
+        renderFailedBody: '插件自身出错了，刷新页面可重试。',
       },
       en: {
         nav: 'Sessions & Trash',
         title: 'Sessions & trash',
-        intro: 'Deleted sessions move to a local trash folder ({root}) and are kept for {days} days, then removed automatically. Everything happens on this machine — no network.',
+        intro: 'Deleted sessions first move to a local trash folder and are kept for {days} days, then removed automatically. Everything happens on this machine — no network.',
+        trashRoot: 'Trash location',
+        sweepInterval: 'Auto-checked every {hours} h',
         refresh: 'Refresh',
         sweep: 'Purge expired',
         loading: 'Loading…',
         error: 'Failed: {error}',
-        sessionsTitle: 'Sessions ({total}, {deletable} deletable)',
-        trashTitle: 'Trash ({count}, {size})',
-        trashEmpty: 'Trash is empty.',
-        colSession: 'Session',
-        colWorkspace: 'Workspace',
-        colFlags: 'State',
-        colTime: 'Time',
+        sessionsTitle: 'Sessions',
+        trashTitle: 'Trash',
+        countUnit: '{n}',
+        deletableHint: '{n} deletable',
+        totalSize: '{size}',
+        trashEmptyTitle: 'Trash is empty',
+        trashEmptyBody: 'Deleted sessions appear here and can be restored within the retention window.',
+        sessionsEmptyTitle: 'No sessions yet',
+        sessionsEmptyBody: 'Sessions show up here once they exist.',
         labelCreated: 'created',
         labelUpdated: 'last',
-        colActions: 'Actions',
-        colDeleted: 'Deleted',
-        colRemain: 'Kept for',
+        labelDeleted: 'deleted',
+        labelRemain: 'kept for',
         untitled: 'Untitled session',
+        untitledTrash: 'Deleted session',
         flagRunning: 'running',
         flagOpen: 'open',
         flagOk: 'deletable',
         flagBroken: 'broken entry',
+        blockedRunning: 'The session is running — stop it before deleting.',
+        blockedOpen: 'The session is open in the browser — close it before deleting.',
         delete: 'Move to trash',
         restore: 'Restore',
         purge: 'Delete forever',
         days: '{n} d',
+        daysLeft: 'removed in {n} d',
+        expiring: 'expiring soon',
         justNow: 'just now',
         minutesAgo: '{n} min ago',
         hoursAgo: '{n} h ago',
@@ -107,7 +140,7 @@ window.__ModuleLoader__.load({
         confirmDeleteTitle: 'Delete session',
         confirmDeleteDesc: 'Move {n} session(s) to the local trash. They can be restored within {days} days; after that they are removed automatically.',
         confirmPurgeTitle: 'Delete forever',
-        confirmPurgeDesc: 'Permanently remove {n} trash entr(ies) from disk. This **cannot** be undone.',
+        confirmPurgeDesc: 'Permanently remove {n} trash entr(ies) from disk. This cannot be undone.',
         ackDelete: 'I understand these sessions move to the trash',
         ackPurge: 'I understand this is permanent and cannot be undone',
         cancel: 'Cancel',
@@ -119,6 +152,8 @@ window.__ModuleLoader__.load({
         donePurged: 'Permanently deleted: {n}',
         partial: 'Some failed: ',
         needReload: 'If a restored session does not show up right away, refresh the page.',
+        renderFailedTitle: 'Panel failed to render',
+        renderFailedBody: 'The plugin hit an error. Refresh the page to retry.',
       },
     }
 
@@ -156,6 +191,357 @@ window.__ModuleLoader__.load({
       return text
     }
 
+    // --- 样式（只取 --dsw-* 设计变量；类名 st- 前缀避免冲突）-------------------------
+
+    const STYLE_TAG_ID = 'dsh-session-trash/SessionTrash.css'
+
+    const css = {
+      section: 'st-section',
+      heading: 'st-heading',
+      intro: 'st-intro',
+      introPath: 'st-introPath',
+      notice: 'st-notice',
+      noticeIcon: 'st-noticeIcon',
+      error: 'st-error',
+      group: 'st-group',
+      groupHead: 'st-groupHead',
+      groupTitle: 'st-groupTitle',
+      groupCount: 'st-groupCount',
+      groupMeta: 'st-groupMeta',
+      groupBody: 'st-groupBody',
+      groupActions: 'st-groupActions',
+      list: 'st-list',
+      card: 'st-card',
+      cardMain: 'st-cardMain',
+      cardTitle: 'st-cardTitle',
+      cardSub: 'st-cardSub',
+      cardMono: 'st-cardMono',
+      cardSide: 'st-cardSide',
+      cardTime: 'st-cardTime',
+      cardTimeLabel: 'st-cardTimeLabel',
+      cardActions: 'st-cardActions',
+      chips: 'st-chips',
+      chip: 'st-chip',
+      chipRunning: 'st-chipRunning',
+      chipOpen: 'st-chipOpen',
+      remain: 'st-remain',
+      remainExpired: 'st-remainExpired',
+      empty: 'st-empty',
+      emptyTitle: 'st-emptyTitle',
+      emptyBody: 'st-emptyBody',
+      ack: 'st-ack',
+      ackBox: 'st-ackBox',
+      ackText: 'st-ackText',
+      confirmTarget: 'st-confirmTarget',
+      confirmTargetTitle: 'st-confirmTargetTitle',
+      confirmTargetMeta: 'st-confirmTargetMeta',
+    }
+
+    const STYLES = `
+.${css.section} {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 760px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+}
+.${css.heading} {
+  margin: 0;
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 600;
+}
+.${css.intro} {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 13px;
+  line-height: 21px;
+}
+.${css.introPath} {
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  word-break: break-all;
+}
+.${css.notice} {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border: .5px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, transparent);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 19px;
+}
+.${css.noticeIcon} {
+  flex: none;
+  margin-top: 2px;
+  color: var(--dsw-alias-state-success-primary);
+}
+.${css.error} {
+  border-color: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-state-error-primary);
+}
+.${css.error} .${css.noticeIcon} {
+  color: inherit;
+}
+.${css.group} {
+  display: flex;
+  flex-direction: column;
+  border: .5px solid var(--dsw-alias-border-l3);
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  overflow: hidden;
+}
+.${css.groupHead} {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 8px 10px 8px 16px;
+  border-bottom: .5px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-layer-2, transparent);
+}
+.${css.groupTitle} {
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 600;
+}
+.${css.groupCount} {
+  min-width: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--dsw-alias-fill-l2, var(--dsw-alias-bg-layer-3, transparent));
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+.${css.groupMeta} {
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.${css.groupActions} {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.${css.groupBody} {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+}
+.${css.list} {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.${css.card} {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  min-height: 54px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 8px;
+  transition: background .12s var(--ds-ease-in-out, ease);
+}
+.${css.card}:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.${css.cardMain} {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+.${css.cardTitle} {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.${css.cardSub} {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 17px;
+}
+.${css.cardMono} {
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-quaternary, var(--dsw-alias-label-tertiary));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.${css.cardSide} {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex: none;
+  min-width: 84px;
+  text-align: right;
+}
+.${css.cardTime} {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.${css.cardTimeLabel} {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.${css.cardActions} {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.${css.chips} {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.${css.chip} {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: .5px solid var(--dsw-alias-border-l3);
+  border-radius: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.${css.chipRunning} {
+  border-color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.${css.chipOpen} {
+  color: var(--dsw-alias-label-tertiary);
+}
+.${css.remain} {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.${css.remainExpired} {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.${css.empty} {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 116px;
+  padding: 22px 14px;
+  color: var(--dsw-alias-label-tertiary);
+  text-align: center;
+}
+.${css.emptyTitle} {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+}
+.${css.emptyBody} {
+  font-size: 12px;
+  line-height: 18px;
+}
+.${css.ack} {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: .5px solid var(--dsw-alias-border-l3);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, transparent);
+  cursor: pointer;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  line-height: 19px;
+}
+.${css.ackBox} {
+  flex: none;
+  margin-top: 2px;
+  cursor: pointer;
+  accent-color: var(--dsw-alias-brand-primary, var(--dsw-alias-state-error-primary));
+}
+.${css.ackText} {
+  min-width: 0;
+}
+.${css.confirmTarget} {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, transparent);
+}
+.${css.confirmTargetTitle} {
+  color: var(--dsw-alias-label-primary);
+  font-size: 13.5px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.${css.confirmTargetMeta} {
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: reduce) {
+  .${css.card} { transition: none; }
+}
+`
+
+    let stylesMounted = false
+
+    /** 注入样式表（幂等），与内置插件的 data-plugin-css 约定一致。 */
+    function mountStyles() {
+      if (stylesMounted || typeof document === 'undefined') return
+      if (document.querySelector(`style[data-plugin-css=${JSON.stringify(STYLE_TAG_ID)}]`)) {
+        stylesMounted = true
+        return
+      }
+      const tag = document.createElement('style')
+      tag.dataset.plugin = 'dsh-session-trash'
+      tag.dataset.pluginCss = STYLE_TAG_ID
+      tag.textContent = STYLES
+      document.head.appendChild(tag)
+      stylesMounted = true
+    }
+
+    // --- 小工具 -------------------------------------------------------------------
+
     function fmtSize(bytes) {
       if (!bytes || bytes < 0) return '0 B'
       const units = ['B', 'KB', 'MB', 'GB']
@@ -177,7 +563,7 @@ window.__ModuleLoader__.load({
       return t('daysAgo', { n: Math.floor(diff / 86400000) })
     }
 
-    // 绝对时间（本地时区），用于"创建 / 最近活动"
+    // 绝对时间（本地时区），用于"创建 / 最近更新 / 删除于"
     function fmtTime(ms) {
       if (!ms) return '—'
       const d = new Date(ms)
@@ -185,11 +571,14 @@ window.__ModuleLoader__.load({
       return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
     }
 
-    function remainText(entry) {
+    function remainDays(entry) {
       const until = entry.retainUntil || (entry.deletedAt || 0) + 15 * 86400000
-      const left = until - Date.now()
-      if (left <= 0) return t('days', { n: 0 })
-      return t('days', { n: Math.max(1, Math.round(left / 86400000)) })
+      return Math.max(0, Math.round((until - Date.now()) / 86400000))
+    }
+
+    // element-style 简写，避免一行一个 React.createElement 的噪声。
+    function el(tag, props, ...children) {
+      return React.createElement(tag, props, ...children)
     }
 
     // --- 与本机端点通信（只有相对路径）--------------------------------------------
@@ -212,80 +601,215 @@ window.__ModuleLoader__.load({
       return data
     }
 
-    // --- 样式（只用主题变量，跟随明暗）--------------------------------------------
+    // --- 卡片小组件 ---------------------------------------------------------------
 
-    const styles = {
-      wrap: { padding: '4px 0', fontSize: 13, color: 'var(--dsw-alias-text-primary, inherit)' },
-      intro: { opacity: 0.72, lineHeight: 1.6, margin: '4px 0 14px' },
-      bar: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 },
-      btn: {
-        padding: '4px 12px',
-        fontSize: 13,
-        borderRadius: 6,
-        cursor: 'pointer',
-        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35))',
-        background: 'transparent',
-        color: 'inherit',
-      },
-      btnDanger: {
-        padding: '4px 12px',
-        fontSize: 13,
-        borderRadius: 6,
-        cursor: 'pointer',
-        border: '1px solid var(--dsw-alias-state-error-primary, #e5484d)',
-        background: 'transparent',
-        color: 'var(--dsw-alias-state-error-primary, #e5484d)',
-      },
-      btnPrimary: {
-        padding: '4px 12px',
-        fontSize: 13,
-        borderRadius: 6,
-        cursor: 'pointer',
-        border: '1px solid var(--dsw-alias-state-error-primary, #e5484d)',
-        background: 'var(--dsw-alias-state-error-primary, #e5484d)',
-        color: '#fff',
-      },
-      disabled: { opacity: 0.45, cursor: 'default' },
-      sectionTitle: { fontWeight: 600, margin: '16px 0 8px' },
-      table: { width: '100%', borderCollapse: 'collapse', fontSize: 12.5 },
-      th: {
-        textAlign: 'left',
-        fontWeight: 500,
-        opacity: 0.6,
-        padding: '6px 8px',
-        borderBottom: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25))',
-      },
-      td: {
-        padding: '7px 8px',
-        borderBottom: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.14))',
-        verticalAlign: 'top',
-      },
-      tag: {
-        display: 'inline-block',
-        padding: '0 6px',
-        marginRight: 4,
-        borderRadius: 4,
-        fontSize: 11,
-        lineHeight: '17px',
-        border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.35))',
-        opacity: 0.85,
-      },
-      mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', opacity: 0.6, fontSize: 11.5 },
-      empty: { opacity: 0.55, padding: '10px 0' },
-      ackRow: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, fontSize: 12.5 },
-      err: { color: 'var(--dsw-alias-state-error-primary, #e5484d)', marginTop: 10, fontSize: 12.5 },
-      ok: { opacity: 0.8, marginTop: 8, fontSize: 12.5 },
+    /** 状态徽标：运行中 / 打开中 / 可删除。 */
+    function Flags(props) {
+      const { row } = props
+      const chips = []
+      if (row.running) {
+        chips.push(el('span', { key: 'run', className: `${css.chip} ${css.chipRunning}` }, t('flagRunning')))
+      }
+      if (row.open) {
+        chips.push(el('span', { key: 'open', className: `${css.chip} ${css.chipOpen}` }, t('flagOpen')))
+      }
+      if (!chips.length) return null
+      return el('div', { className: css.chips }, chips)
+    }
+
+    /** 回收站条目卡片。 */
+    function TrashCard(props) {
+      const { entry, busy, onRestore, onPurge } = props
+      const days = remainDays(entry)
+      const expiring = days <= 1
+      const created = entry.createdAt ? `${t('labelCreated')} ${fmtTime(entry.createdAt)}` : null
+      return el(
+        'li',
+        { className: css.card },
+        el(
+          'div',
+          { className: css.cardMain },
+          el('div', { className: css.cardTitle }, entry.title || t('untitledTrash')),
+          el(
+            'div',
+            { className: css.cardSub },
+            el('span', null, `${t('labelDeleted')} ${fmtAgo(entry.deletedAt)}`),
+            entry.sessionId || entry.trashId
+              ? el('span', { className: css.cardMono }, entry.sessionId || entry.trashId)
+              : null,
+            created ? el('span', { className: css.cardMono }, created) : null,
+          ),
+        ),
+        el(
+          'div',
+          { className: css.cardSide },
+          el(
+            'span',
+            { className: expiring ? `${css.remain} ${css.remainExpired}` : css.remain },
+            t('daysLeft', { n: days }),
+          ),
+          expiring ? el('span', { className: css.cardTimeLabel }, t('expiring')) : null,
+        ),
+        el(
+          'div',
+          { className: css.cardActions },
+          el(
+            Button,
+            {
+              variant: 'outline',
+              size: 'sm',
+              disabled: busy,
+              icon: IconRestore ? el(IconRestore, { size: 14 }) : undefined,
+              onClick: () => onRestore(entry),
+            },
+            t('restore'),
+          ),
+          el(
+            Button,
+            {
+              variant: 'outline',
+              size: 'sm',
+              disabled: busy,
+              icon: IconTrashOutline16 ? el(IconTrashOutline16, { size: 14 }) : undefined,
+              onClick: () => onPurge(entry),
+            },
+            t('purge'),
+          ),
+        ),
+      )
+    }
+
+    /** 删除被阻止的原因文案；供按钮 tooltip 使用。 */
+    function blockReasonLabel(row) {
+      if (row.blockReason === 'running') return t('blockedRunning')
+      if (row.blockReason === 'open') return t('blockedOpen')
+      return null
+    }
+
+    /** 会话条目卡片：标题 + 元信息 + 状态徽标 + 删除按钮（被阻止时用 tooltip 说明原因）。 */
+    function SessionCard(props) {
+      const { row, busy, onDelete } = props
+      const blocked = !row.deletable
+      const reason = blockReasonLabel(row) || t('blockedOpen')
+      const button = el(
+        Button,
+        {
+          variant: 'outline',
+          size: 'sm',
+          disabled: busy || blocked,
+          icon: IconTrashOutline16 ? el(IconTrashOutline16, { size: 14 }) : undefined,
+          onClick: () => onDelete(row),
+        },
+        t('delete'),
+      )
+      return el(
+        'li',
+        { className: css.card },
+        el(
+          'div',
+          { className: css.cardMain },
+          el('div', { className: css.cardTitle }, row.title || t('untitled')),
+          el(
+            'div',
+            { className: css.cardSub },
+            el('span', { className: css.cardMono }, row.sessionId),
+            row.workspaceTitle ? el('span', null, row.workspaceTitle) : null,
+            el('span', null, `${t('labelUpdated')} ${fmtAgo(row.updatedAt || row.createdAt)}`),
+            el('span', { className: css.cardMono }, `${t('labelCreated')} ${fmtTime(row.createdAt)}`),
+          ),
+        ),
+        el(Flags, { row }),
+        blocked
+          ? el(Tooltip, { label: reason, side: 'left', delayMs: 300 }, el('span', { className: css.cardActions }, button))
+          : el('div', { className: css.cardActions }, button),
+      )
+    }
+
+
+    /** 分组外框：标题 + 计数 + 右上角操作。 */
+    function Group(props) {
+      const { title, count, meta, actions, children } = props
+      return el(
+        'section',
+        { className: css.group },
+        el(
+          'header',
+          { className: css.groupHead },
+          el('h3', { className: css.groupTitle }, title),
+          el('span', { className: css.groupCount }, String(count)),
+          meta ? el('span', { className: css.groupMeta }, meta) : null,
+          actions ? el('div', { className: css.groupActions }, actions) : null,
+        ),
+        children,
+      )
+    }
+
+    function Empty(props) {
+      return el(
+        'div',
+        { className: css.empty },
+        el(IconTrashOutline16 ? IconTrashOutline16 : 'span', IconTrashOutline16 ? { size: 20 } : null),
+        el('div', { className: css.emptyTitle }, props.title),
+        props.body ? el('div', { className: css.emptyBody }, props.body) : null,
+      )
     }
 
     // --- 设置页面板 ----------------------------------------------------------------
 
-    function SessionTrashSection(props) {
+    /**
+     * 错误边界：插件渲染或运行时抛错时兜底。
+     *
+     * 为什么需要：本插件注册在 `settings.section` 插槽。React 中一个组件抛错会卸载
+     * 整棵父树——设置面板会整个白掉，而且必须刷新页面才能恢复。包一层 boundary 后，
+     * 插件自身出错只显示一行可重试的提示，设置面板其余部分不受影响。
+     */
+    class TrashBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+      }
+
+      static getDerivedStateFromError() {
+        return { failed: true }
+      }
+
+      componentDidCatch(error) {
+        try {
+          console.error('[dsh-session-trash] 渲染失败，已降级显示：', error)
+        } catch {
+          /* console 不可用 */
+        }
+      }
+
+      render() {
+        if (this.state.failed) {
+          return el(
+            'div',
+            { className: css.empty, role: 'alert' },
+            el('div', { className: css.emptyTitle }, t('renderFailedTitle')),
+            el('div', { className: css.emptyBody }, t('renderFailedBody')),
+          )
+        }
+        return this.props.children
+      }
+    }
+
+    /** 注册到 settings.section 的组件：面板外面裹一层错误边界。 */
+    function SectionWithBoundary() {
+      return el(TrashBoundary, null, el(SessionTrashSection, null))
+    }
+
+    function SessionTrashSection() {
       const [state, setState] = useState(null)
       const [error, setError] = useState(null)
       const [busy, setBusy] = useState(false)
       const [notice, setNotice] = useState(null)
-      const [pending, setPending] = useState(null) // { kind: 'delete' | 'purge', ids: [], label: '' }
+      const [pending, setPending] = useState(null) // { kind: 'delete' | 'purge', ids: [], label: '', meta: '' }
       const [acked, setAcked] = useState(false)
+
+      useEffect(() => {
+        mountStyles()
+      }, [])
 
       const load = useCallback(async () => {
         try {
@@ -318,9 +842,9 @@ window.__ModuleLoader__.load({
             const results = Array.isArray(data.results) ? data.results : []
             const failed = results.filter((item) => item.ok === false)
             if (failed.length > 0) {
-              setNotice(`${t('partial')}${failed.map((item) => item.error).join('; ')}`)
+              setNotice({ tone: 'error', text: `${t('partial')}${failed.map((item) => item.error).join('; ')}` })
             } else if (onDone) {
-              setNotice(onDone(results.filter((item) => item.ok !== false).length))
+              setNotice({ tone: 'ok', text: onDone(results.filter((item) => item.ok !== false).length) })
             }
             await load()
             await refreshSessions()
@@ -337,14 +861,26 @@ window.__ModuleLoader__.load({
 
       const sessions = (state && state.sessions && state.sessions.items) || []
       const trash = (state && state.trash && state.trash.items) || []
+      const rows = useMemo(() => sessions.slice(0, 200), [sessions])
 
       const onDelete = useCallback((row) => {
         setAcked(false)
-        setPending({ kind: 'delete', ids: [row.sessionId], label: row.title || row.sessionId })
+        setPending({
+          kind: 'delete',
+          ids: [row.sessionId],
+          label: row.title || row.sessionId,
+          meta: row.sessionId,
+        })
       }, [])
+
       const onPurge = useCallback((entry) => {
         setAcked(false)
-        setPending({ kind: 'purge', ids: [entry.trashId], label: entry.title || entry.sessionId || entry.trashId })
+        setPending({
+          kind: 'purge',
+          ids: [entry.trashId],
+          label: entry.title || entry.sessionId || entry.trashId,
+          meta: entry.sessionId || entry.trashId,
+        })
       }, [])
 
       const confirm = useCallback(() => {
@@ -356,236 +892,195 @@ window.__ModuleLoader__.load({
         }
       }, [pending, acked, run])
 
-      const rows = sessions.slice(0, 200)
+      const retentionDays = (state && state.retentionDays) || 15
+      const sweepHours = (state && state.sweepIntervalHours) || 6
 
-      return React.createElement(
+      const header = el(
         'div',
-        { style: styles.wrap },
-        React.createElement(
-          'div',
-          { style: styles.bar },
-          React.createElement(
-            'button',
-            { type: 'button', style: { ...styles.btn, ...(busy ? styles.disabled : {}) }, disabled: busy, onClick: () => void load() },
-            t('refresh'),
-          ),
-          React.createElement(
-            'button',
-            {
-              type: 'button',
-              style: { ...styles.btn, ...(busy || trash.length === 0 ? styles.disabled : {}) },
-              disabled: busy || trash.length === 0,
-              onClick: () => void run('sweep', {}, null),
-            },
-            t('sweep'),
-          ),
-          state
-            ? React.createElement('span', { style: styles.mono }, `${ROUTE} · ${t('days', { n: state.retentionDays })}`)
-            : null,
+        null,
+        el('h2', { className: css.heading }, t('title')),
+        el(
+          'p',
+          { className: css.intro },
+          t('intro', { days: retentionDays }),
+          ' ',
+          el('span', { className: css.introPath }, (state && state.trashRoot) || '~/.dsh/session-trash'),
         ),
+      )
 
-        React.createElement(
-          'div',
-          { style: styles.intro },
-          t('intro', { root: (state && state.trashRoot) || '~/.dsh/session-trash', days: (state && state.retentionDays) || 15 }),
-        ),
+      const banner = []
+      if (notice) {
+        banner.push(
+          el(
+            'div',
+            { key: 'notice', className: css.notice, role: 'status' },
+            notice.tone === 'error'
+              ? el(IconWarningOutline16 || 'span', { size: 14, className: css.noticeIcon })
+              : el(IconCheckOutline16 || 'span', { size: 14, className: css.noticeIcon }),
+            el('span', null, notice.text),
+          ),
+        )
+      }
+      if (error) {
+        banner.push(
+          el(
+            'div',
+            { key: 'error', className: `${css.notice} ${css.error}`, role: 'alert' },
+            el(IconWarningOutline16 || 'span', { size: 14, className: css.noticeIcon }),
+            el('span', null, t('error', { error })),
+          ),
+        )
+      }
 
-        notice ? React.createElement('div', { style: styles.ok }, notice) : null,
-        error ? React.createElement('div', { style: styles.err, role: 'alert' }, t('error', { error })) : null,
-        !state && !error ? React.createElement('div', { style: styles.empty }, t('loading')) : null,
-
-        state
-          ? React.createElement(
-              'div',
-              null,
-              React.createElement('div', { style: styles.sectionTitle }, t('trashTitle', { count: state.trash.count, size: fmtSize(state.trash.bytes) })),
-              trash.length === 0
-                ? React.createElement('div', { style: styles.empty }, t('trashEmpty'))
-                : React.createElement(
-                    'table',
-                    { style: styles.table },
-                    React.createElement(
-                      'thead',
-                      null,
-                      React.createElement(
-                        'tr',
-                        null,
-                        React.createElement('th', { style: styles.th }, t('colSession')),
-                        React.createElement('th', { style: styles.th }, t('colDeleted')),
-                        React.createElement('th', { style: styles.th }, t('colRemain')),
-                        React.createElement('th', { style: styles.th }, t('colActions')),
-                      ),
-                    ),
-                    React.createElement(
-                      'tbody',
-                      null,
-                      trash.map((entry) =>
-                        React.createElement(
-                          'tr',
-                          { key: entry.trashId },
-                          React.createElement(
-                            'td',
-                            { style: styles.td },
-                            React.createElement('div', null, entry.title || t('untitled')),
-                            React.createElement('div', { style: styles.mono }, entry.sessionId || entry.trashId),
-                          React.createElement('div', { style: styles.mono }, `${t('labelCreated')} ${fmtTime(entry.createdAt)}`),
-                          ),
-                          React.createElement('td', { style: styles.td }, fmtAgo(entry.deletedAt)),
-                          React.createElement('td', { style: styles.td }, remainText(entry)),
-                          React.createElement(
-                            'td',
-                            { style: styles.td },
-                            React.createElement(
-                              'button',
-                              {
-                                type: 'button',
-                                style: { ...styles.btn, marginRight: 6, ...(busy ? styles.disabled : {}) },
-                                disabled: busy,
-                                onClick: () => void run('restore', { trashIds: [entry.trashId] }, (n) => t('doneRestored', { n })),
-                              },
-                              t('restore'),
-                            ),
-                            React.createElement(
-                              'button',
-                              { type: 'button', style: { ...styles.btnDanger, ...(busy ? styles.disabled : {}) }, disabled: busy, onClick: () => onPurge(entry) },
-                              t('purge'),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-
-              React.createElement('div', { style: styles.sectionTitle }, t('sessionsTitle', { total: state.sessions.total, deletable: state.sessions.deletable })),
-              React.createElement(
-                'table',
-                { style: styles.table },
-                React.createElement(
-                  'thead',
-                  null,
-                  React.createElement(
-                    'tr',
-                    null,
-                    React.createElement('th', { style: styles.th }, t('colSession')),
-                    React.createElement('th', { style: styles.th }, t('colWorkspace')),
-                    React.createElement('th', { style: styles.th }, t('colTime')),
-                    React.createElement('th', { style: styles.th }, t('colFlags')),
-                    React.createElement('th', { style: styles.th }, t('colActions')),
-                  ),
-                ),
-                React.createElement(
-                  'tbody',
-                  null,
-                  rows.map((row) =>
-                    React.createElement(
-                      'tr',
-                      { key: row.sessionId },
-                      React.createElement(
-                        'td',
-                        { style: styles.td },
-                        React.createElement('div', null, row.title || t('untitled')),
-                        React.createElement('div', { style: styles.mono }, row.sessionId),
-                      ),
-                      React.createElement(
-                        'td',
-                        { style: styles.td },
-                        React.createElement('div', null, `${t('labelUpdated')} ${fmtTime(row.updatedAt)}`),
-                        React.createElement('div', { style: styles.mono }, `${fmtAgo(row.updatedAt || row.createdAt)}`),
-                        React.createElement('div', { style: styles.mono }, `${t('labelCreated')} ${fmtTime(row.createdAt)}`),
-                      ),
-                      React.createElement('td', { style: styles.td }, row.workspaceTitle || '—'),
-                      React.createElement(
-                        'td',
-                        { style: styles.td },
-                        row.running ? React.createElement('span', { style: styles.tag }, t('flagRunning')) : null,
-                        row.open ? React.createElement('span', { style: styles.tag }, t('flagOpen')) : null,
-                        row.deletable ? React.createElement('span', { style: styles.tag }, t('flagOk')) : null,
-                      ),
-                      React.createElement(
-                        'td',
-                        { style: styles.td },
-                        React.createElement(
-                          'button',
-                          {
-                            type: 'button',
-                            title: row.deletable ? t('delete') : row.blockReason === 'running' ? t('flagRunning') : t('flagOpen'),
-                            style: { ...styles.btn, ...(busy || !row.deletable ? styles.disabled : {}) },
-                            disabled: busy || !row.deletable,
-                            onClick: () => onDelete(row),
-                          },
-                          t('delete'),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              React.createElement('div', { style: styles.empty }, t('needReload')),
-            )
-          : null,
-
-        pending
-          ? React.createElement(
-              Modal,
+      const trashGroup = el(
+        Group,
+        {
+          key: 'trash',
+          title: t('trashTitle'),
+          count: (state && state.trash && state.trash.count) || 0,
+          meta: state ? `${fmtSize(state.trash.bytes)} · ${t('sweepInterval', { hours: sweepHours })}` : null,
+          actions: [
+            el(
+              Button,
               {
-                open: true,
-                onClose: () => {
-                  setPending(null)
-                  setAcked(false)
-                },
-                title: pending.kind === 'delete' ? t('confirmDeleteTitle') : t('confirmPurgeTitle'),
-                closeLabel: t('cancel'),
-                description:
-                  pending.kind === 'delete'
-                    ? t('confirmDeleteDesc', { n: pending.ids.length, days: (state && state.retentionDays) || 15 })
-                    : t('confirmPurgeDesc', { n: pending.ids.length }).split('**').join(''),
-                footer: [
-                  React.createElement(
-                    'button',
-                    {
-                      key: 'cancel',
-                      type: 'button',
-                      disabled: busy,
-                      style: { ...styles.btn, ...(busy ? styles.disabled : {}) },
-                      onClick: () => {
-                        setPending(null)
-                        setAcked(false)
-                      },
-                    },
-                    t('cancel'),
-                  ),
-                  React.createElement(
-                    'button',
-                    {
-                      key: 'confirm',
-                      type: 'button',
-                      disabled: busy || !acked,
-                      onClick: confirm,
-                      style: {
-                        ...(pending.kind === 'delete' ? styles.btnPrimary : styles.btnDanger),
-                        ...(busy || !acked ? styles.disabled : {}),
-                      },
-                    },
-                    busy ? t('busy') : t('confirm'),
-                  ),
-                ],
+                key: 'sweep',
+                variant: 'outline',
+                size: 'sm',
+                disabled: busy || trash.length === 0,
+                icon: IconRefreshOutline14 ? el(IconRefreshOutline14, { size: 14 }) : undefined,
+                onClick: () => void run('sweep', {}, null),
               },
-              [
-                React.createElement('div', { key: 'label', style: styles.mono }, pending.label),
-                React.createElement(
-                  'label',
-                  { key: 'ack', style: styles.ackRow },
-                  React.createElement('input', {
-                    type: 'checkbox',
-                    checked: acked,
+              t('sweep'),
+            ),
+          ],
+        },
+        trash.length === 0
+          ? el(Empty, { key: 'empty', title: t('trashEmptyTitle'), body: t('trashEmptyBody') })
+          : el(
+              'ul',
+              { className: css.groupBody },
+              trash.map((entry) =>
+                el(TrashCard, {
+                  key: entry.trashId,
+                  entry,
+                  busy,
+                  onRestore: (item) =>
+                    void run('restore', { trashIds: [item.trashId] }, (n) => t('doneRestored', { n })),
+                  onPurge,
+                }),
+              ),
+            ),
+      )
+
+      const sessionsGroup = el(
+        Group,
+        {
+          key: 'sessions',
+          title: t('sessionsTitle'),
+          count: state ? state.sessions.total : 0,
+          meta: state ? t('deletableHint', { n: state.sessions.deletable }) : null,
+          actions: [
+            el(
+              Button,
+              {
+                key: 'refresh',
+                variant: 'outline',
+                size: 'sm',
+                disabled: busy,
+                onClick: () => void load(),
+              },
+              t('refresh'),
+            ),
+          ],
+        },
+        !state
+          ? el('div', { className: css.empty }, el(StateDot ? StateDot : 'span', StateDot ? { state: 'ongoing' } : null), el('div', { className: css.emptyTitle }, t('loading')))
+          : rows.length === 0
+            ? el(Empty, { title: t('sessionsEmptyTitle'), body: t('sessionsEmptyBody') })
+            : el(
+                'ul',
+                { className: css.groupBody },
+                rows.map((row) => el(SessionCard, { key: row.sessionId, row, busy, onDelete })),
+              ),
+      )
+
+      const modal = pending
+        ? el(
+            Modal,
+            {
+              open: true,
+              onClose: () => {
+                setPending(null)
+                setAcked(false)
+              },
+              title: pending.kind === 'delete' ? t('confirmDeleteTitle') : t('confirmPurgeTitle'),
+              closeLabel: t('cancel'),
+              description:
+                pending.kind === 'delete'
+                  ? t('confirmDeleteDesc', { n: pending.ids.length, days: retentionDays })
+                  : t('confirmPurgeDesc', { n: pending.ids.length }),
+              footer: [
+                el(
+                  Button,
+                  {
+                    key: 'cancel',
+                    variant: 'outline',
                     disabled: busy,
-                    onChange: (event) => setAcked(event.target.checked),
-                  }),
-                  pending.kind === 'delete' ? t('ackDelete') : t('ackPurge'),
+                    onClick: () => {
+                      setPending(null)
+                      setAcked(false)
+                    },
+                  },
+                  t('cancel'),
+                ),
+                el(
+                  Button,
+                  {
+                    key: 'confirm',
+                    variant: 'primary',
+                    disabled: busy || !acked,
+                    onClick: confirm,
+                  },
+                  busy ? t('busy') : t('confirm'),
                 ),
               ],
-            )
-          : null,
+            },
+            [
+              el(
+                'div',
+                { key: 'target', className: css.confirmTarget },
+                el('div', { className: css.confirmTargetTitle }, pending.label),
+                pending.meta ? el('div', { className: css.confirmTargetMeta }, pending.meta) : null,
+              ),
+              el(
+                'label',
+                { key: 'ack', className: css.ack },
+                el('input', {
+                  type: 'checkbox',
+                  className: css.ackBox,
+                  checked: acked,
+                  disabled: busy,
+                  onChange: (event) => setAcked(event.target.checked),
+                }),
+                el(
+                  'span',
+                  { className: css.ackText },
+                  pending.kind === 'delete' ? t('ackDelete') : t('ackPurge'),
+                ),
+              ),
+            ],
+          )
+        : null
+
+      return el(
+        'div',
+        { className: css.section },
+        header,
+        banner,
+        trashGroup,
+        sessionsGroup,
+        el('div', { className: css.intro }, t('needReload')),
+        modal,
       )
     }
 
@@ -596,6 +1091,7 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       // 只声明必需要的 slots；其余服务用 ctx.get / ctx.inject 惰性获取，
       // 这样即使某个服务缺失也不会让整个 web 启动检查失败。
+      mountStyles()
       rootSessions = ctx.get('sessions')
       if (!rootSessions) {
         ctx.inject(['sessions'], (sub) => {
@@ -632,7 +1128,7 @@ window.__ModuleLoader__.load({
             label: () => t('nav'),
             locale: NS,
           },
-          SessionTrashSection,
+          SectionWithBoundary,
         )
         return dispose
       })
