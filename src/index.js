@@ -9,6 +9,7 @@
 //   POST /__dsh-session-trash/purge    { trashIds: [...] }    彻底删除
 //   POST /__dsh-session-trash/empty    清空回收站（以服务端当下内容为准）
 //   POST /__dsh-session-trash/sweep    立即清理超过保留期的条目
+//   POST /__dsh-session-trash/unarchive { sessionIds: [...] }  已归档的会话 → 恢复显示
 //
 // 删除步骤（顺序是刻意的，和官方存储服务保持内存/磁盘一致）：
 //   1. 拒绝运行中（agents.status === 'running'）与当前已打开（sessions.get）的会话；
@@ -588,6 +589,75 @@ function emptyTrash(ctx) {
   return results
 }
 
+// --- 归档名单（官方 archiveSession 的背面）------------------------------------
+
+// 官方「归档」把会话 id 追加进 workspace 存储域的 global.archivedSessionIds：
+// 会话文件、工作区记账槽位一律不动，只是侧边栏不再渲染它。官方当前既没有取消
+// 归档的接口也没有按钮，这里补上背面：读名单还原成可读行，写名单把 id 摘掉。
+
+// 读归档名单。域句柄缺失时返回空数组，老版本 DSH 上也能优雅降级。
+function readArchivedIds(ctx) {
+  const storage = ctx.get('storageDomain')
+  const workspace = storage && typeof storage.get === 'function' ? storage.get('workspace') : undefined
+  const global = workspace && typeof workspace === 'object' ? workspace.global : undefined
+  const state = global && typeof global.get === 'function' ? global.get() : undefined
+  return state && Array.isArray(state.archivedSessionIds) ? state.archivedSessionIds.map(String) : []
+}
+
+// 名单 → 可读行。exists 独立走一次文件系统确认：persistence 对「日志已被删掉」的
+// 会话仍可能返回会话头，所以这里只认磁盘上真实存在的目录。
+async function readArchived(ctx, sessions) {
+  const ids = readArchivedIds(ctx)
+  const byId = new Map(sessions.map((row) => [row.sessionId, row]))
+  const items = []
+  for (let index = 0; index < ids.length; index += 1) {
+    const id = ids[index]
+    const row = byId.get(id)
+    let exists = false
+    try {
+      const dirs = await locateSessionDirs(ctx, id)
+      exists = dirs.some((dir) => fs.existsSync(dir))
+    } catch {
+      exists = false
+    }
+    items.push({
+      sessionId: id,
+      archivedIndex: index,
+      title: row && typeof row.title === 'string' ? row.title : null,
+      workspaceId: row ? row.workspaceId : null,
+      workspaceTitle: row ? row.workspaceTitle : null,
+      exists,
+    })
+  }
+  return { count: items.length, items }
+}
+
+// 把 id 从归档名单里摘掉；只有真的摘掉了才写盘（与官方「已归档则直接返回」对称）。
+async function unarchiveSessions(ctx, ids) {
+  const storage = ctx.get('storageDomain')
+  const workspace = storage && typeof storage.get === 'function' ? storage.get('workspace') : undefined
+  const global = workspace && typeof workspace === 'object' ? workspace.global : undefined
+  if (!global || typeof global.get !== 'function' || typeof global.set !== 'function') {
+    throw new TrashError('当前 DSH 版本没有暴露 workspace 存储域，无法取消归档', 501)
+  }
+  const state = global.get()
+  const current = state && Array.isArray(state.archivedSessionIds) ? state.archivedSessionIds.map(String) : []
+  const results = []
+  const keep = []
+  for (const id of current) {
+    if (ids.includes(id)) results.push({ sessionId: id, ok: true, changed: true })
+    else keep.push(id)
+  }
+  for (const id of ids) {
+    if (!current.includes(id)) results.push({ sessionId: id, ok: false, error: '该会话不在归档名单里' })
+  }
+  if (keep.length !== current.length) {
+    await global.set({ ...state, archivedSessionIds: keep })
+    log(ctx, `[session-trash] 已取消归档 ${current.length - keep.length} 个会话`)
+  }
+  return { results, archivedSessionIds: keep }
+}
+
 // --- 插件入口 ----------------------------------------------------------------
 
 export function apply(ctx) {
@@ -595,11 +665,16 @@ export function apply(ctx) {
     try {
       const sessions = await listSessions(ctx)
       const trash = readTrashEntries()
+      const archived = await readArchived(ctx, sessions)
       sendJson(res, 200, {
         ok: true,
         retentionDays: RETENTION_DAYS,
         sweepIntervalHours: SWEEP_INTERVAL_MS / 3600000,
         trashRoot: trashRoot(),
+        archived: {
+          count: archived.count,
+          items: archived.items,
+        },
         sessions: {
           total: sessions.length,
           deletable: sessions.filter((row) => row.deletable).length,
@@ -712,6 +787,20 @@ export function apply(ctx) {
       kind: 'exact',
       path: `${ROUTE_PREFIX}/sweep`,
       handler: makePost(async () => ({ ok: true, purged: sweepExpired(ctx) })),
+    })
+
+    host.register({
+      kind: 'exact',
+      path: `${ROUTE_PREFIX}/unarchive`,
+      handler: makePost(async (args) => {
+        const ids = Array.isArray(args.sessionIds) ? args.sessionIds.map(String) : []
+        if (ids.length === 0) throw new TrashError('缺少 sessionIds', 400)
+        for (const id of ids) {
+          if (!SESSION_ID_RE.test(id)) throw new TrashError(`非法的会话 id: ${id}`, 400)
+        }
+        const { results, archivedSessionIds } = await unarchiveSessions(ctx, ids)
+        return { ok: true, archivedSessionIds, results }
+      }),
     })
   }
 

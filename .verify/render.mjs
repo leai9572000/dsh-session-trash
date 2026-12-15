@@ -70,6 +70,13 @@ const state = {
       { sessionId: 'session-c', title: '普通会话', workspaceTitle: 'demo', createdAt: 1789600000000, updatedAt: 1789700000000, running: false, open: true, deletable: true },
     ],
   },
+  archived: {
+    count: 2,
+    items: [
+      { sessionId: 'session-keep', title: '被归档的会话', workspaceTitle: 'plugins', exists: true, archivedIndex: 0 },
+      { sessionId: 'session-gone', title: '只剩标记的会话', workspaceTitle: 'MarkCam', exists: false, archivedIndex: 1 },
+    ],
+  },
   trash: {
     count: 2, bytes: 2048, items: [
       { trashId: 'trash-1', sessionId: 'session-x', title: '旧会话', createdAt: 1789632874845, deletedAt: Date.now() - 3600 * 1000, retainUntil: Date.now() + 12 * 86400000 },
@@ -77,7 +84,11 @@ const state = {
     ],
   },
 }
-globalThis.fetch = async () => ({ ok: true, json: async () => state })
+const fetchCalls = []
+globalThis.fetch = async (url, init) => {
+  fetchCalls.push({ url: String(url), init })
+  return { ok: true, json: async () => state }
+}
 
 const primitives = {
   Modal: (p) => h('Modal', p, ...(p.children || [])),
@@ -250,6 +261,7 @@ const cardCounts = (root) => {
   return {
     trash: nodes.filter((n) => typeof n.tag === 'function' && n.tag.name === 'TrashCard').length,
     session: nodes.filter((n) => typeof n.tag === 'function' && n.tag.name === 'SessionCard').length,
+    archived: nodes.filter((n) => typeof n.tag === 'function' && n.tag.name === 'ArchivedCard').length,
     group: nodes.filter((n) => typeof n.tag === 'function' && n.tag.name === 'Group').length,
   }
 }
@@ -258,8 +270,10 @@ if (counts.trash !== state.trash.items.length) fail(`回收站卡片 ${counts.tr
 else ok(`回收站卡片 ${counts.trash} 张（与数据一致）`)
 if (counts.session !== state.sessions.items.length) fail(`会话卡片 ${counts.session} ≠ ${state.sessions.items.length}`)
 else ok(`会话卡片 ${counts.session} 张（与数据一致）`)
-if (counts.group !== 2) fail(`分组数 ${counts.group} ≠ 2`)
-else ok('两个分组：回收站在前、会话在后')
+if (counts.archived !== state.archived.items.length) fail(`已归档卡片 ${counts.archived} ≠ ${state.archived.items.length}`)
+else ok(`已归档卡片 ${counts.archived} 张（与数据一致）`)
+if (counts.group !== 3) fail(`分组数 ${counts.group} ≠ 3`)
+else ok('三个分组：已归档在前、回收站居中、会话在后')
 
 // --- 5) 文案 ------------------------------------------------------------------
 const need = [
@@ -267,6 +281,7 @@ const need = [
   '旧会话', '12 天后删除', '即将过期',
   '改造回收站 UI', '未命名会话', '运行中', '打开中',
   'plugins', 'demo', '可删除 2 个', '2.0 KB',
+  '已归档的会话', '被归档的会话', '恢复显示', '本机已无此会话的数据',
 ]
 const missingText = need.filter((n) => !flat.includes(n))
 if (missingText.length) fail(`缺文案: ${missingText.join(' / ')}`)
@@ -329,19 +344,44 @@ const treeWithModal = panelRoot(renderOnce())
 void treeWithModal
 ok('确认弹窗未常驻（仅在有 pending 操作时挂载 Modal）')
 
+// --- 8b) 已归档会话：只摘隐藏标记，不做二次确认 ------------------------------------
+{
+  const archivedCards = allNodes(tree).filter((n) => typeof n.tag === 'function' && n.tag.name === 'ArchivedCard')
+  const flagged = collectText(archivedCards[1]).join(' · ')
+  if (!flagged.includes('本机已无此会话的数据')) fail('没有本机数据的归档项未标注')
+  else ok('归档卡片标出「本机已无此会话的数据」')
+  const unarchiveBtn = allNodes(tree).filter((n) => isTag(n, 'Button')).find((b) => String(b.props.children).includes('恢复显示'))
+  if (!unarchiveBtn) fail('归档卡片没有「恢复显示」按钮')
+  else if (typeof unarchiveBtn.props.onClick !== 'function') fail('「恢复显示」按钮没有绑定点击')
+  else {
+    unarchiveBtn.props.onClick()
+    const call = fetchCalls.find((c) => c.url.includes('/unarchive'))
+    if (!call) fail('点「恢复显示」没有请求 /unarchive')
+    else {
+      let body = {}
+      try { body = JSON.parse(String(call.init?.body || '{}')) } catch { /* 保持空对象 */ }
+      if (!Array.isArray(body.sessionIds) || body.sessionIds.length !== 1) fail(`unarchive 请求体不对: ${call.init?.body}`)
+      else ok(`「恢复显示」直接 POST /unarchive（sessionIds=${body.sessionIds[0]}，无需二次确认）`)
+    }
+  }
+}
+
 // --- 9) 空数据 ----------------------------------------------------------------
 state.trash.items = []
 state.trash.count = 0
 state.sessions.items = []
 state.sessions.total = 0
 state.sessions.deletable = 0
+state.archived.items = []
+state.archived.count = 0
 const emptyTree = panelRoot(await renderSettled())
 const emptyText = collectText(emptyTree).join(' · ')
 if (!emptyText.includes('回收站是空的')) fail('回收站为空时未显示空状态')
 else if (!emptyText.includes('还没有会话')) fail('会话为空时未显示空状态')
-else ok('空数据显示两处空状态（不再渲染空表格）')
+else if (!emptyText.includes('没有已归档的会话')) fail('归档为空时未显示空状态')
+else ok('空数据显示三处空状态（不再渲染空表格）')
 const emptyCounts = cardCounts(emptyTree)
-if (emptyCounts.trash || emptyCounts.session) fail('空数据下仍渲染了卡片')
+if (emptyCounts.trash || emptyCounts.session || emptyCounts.archived) fail('空数据下仍渲染了卡片')
 else ok('空数据下不渲染任何卡片')
 
 // --- 10) 样式纪律 --------------------------------------------------------------

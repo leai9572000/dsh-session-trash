@@ -54,6 +54,13 @@ window.__ModuleLoader__.load({
         totalSize: '占用 {size}',
         trashEmptyTitle: '回收站是空的',
         trashEmptyBody: '删除的会话会出现在这里，保留期内随时可以恢复。',
+        archivedTitle: '已归档的会话',
+        archivedMeta: '归档只是隐藏，不删数据',
+        archivedEmptyTitle: '没有已归档的会话',
+        archivedEmptyBody: '在侧边栏会话行的「⋯」菜单里点「归档会话」的会话会出现在这里，可以放回来。',
+        archivedNoData: '本机已无此会话的数据',
+        unarchive: '恢复显示',
+        doneUnarchived: '已恢复显示：{n}',
         sessionsEmptyTitle: '还没有会话',
         sessionsEmptyBody: '新建会话后会显示在这里。',
         labelCreated: '创建',
@@ -119,6 +126,13 @@ window.__ModuleLoader__.load({
         totalSize: '{size}',
         trashEmptyTitle: 'Trash is empty',
         trashEmptyBody: 'Deleted sessions appear here and can be restored within the retention window.',
+        archivedTitle: 'Archived sessions',
+        archivedMeta: 'archiving hides, never deletes',
+        archivedEmptyTitle: 'Nothing archived',
+        archivedEmptyBody: 'Sessions archived from the sidebar row menu show up here and can be brought back.',
+        archivedNoData: 'no local data left',
+        unarchive: 'Show again',
+        doneUnarchived: 'Shown again: {n}',
         sessionsEmptyTitle: 'No sessions yet',
         sessionsEmptyBody: 'Sessions show up here once they exist.',
         labelCreated: 'created',
@@ -709,6 +723,42 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    /** 已归档会话卡片：标题 + 元信息 + 恢复显示按钮。只摘掉隐藏标记、不动任何数据，所以不做二次确认。 */
+    function ArchivedCard(props) {
+      const { entry, busy, onUnarchive } = props
+      return el(
+        'li',
+        { className: css.card },
+        el(
+          'div',
+          { className: css.cardMain },
+          el('div', { className: css.cardTitle }, entry.title || t('untitled')),
+          el(
+            'div',
+            { className: css.cardSub },
+            el('span', { className: css.cardMono }, entry.sessionId),
+            entry.workspaceTitle ? el('span', null, entry.workspaceTitle) : null,
+            entry.exists ? null : el('span', { className: css.cardMono }, t('archivedNoData')),
+          ),
+        ),
+        el(
+          'div',
+          { className: css.cardActions },
+          el(
+            Button,
+            {
+              variant: 'outline',
+              size: 'sm',
+              disabled: busy,
+              icon: IconRestore ? el(IconRestore, { size: 14 }) : undefined,
+              onClick: () => onUnarchive(entry),
+            },
+            t('unarchive'),
+          ),
+        ),
+      )
+    }
+
     /** 会话条目卡片：标题 + 元信息 + 状态徽标 + 删除按钮（被阻止时用 tooltip 说明原因）。 */
     function SessionCard(props) {
       const { row, busy, onDelete } = props
@@ -888,6 +938,9 @@ window.__ModuleLoader__.load({
       // 回收站的计数与体积以服务端返回的汇总为准（本地 items 可能被截断）。
       const trashCount = (state && state.trash && state.trash.count) || 0
       const trashBytes = (state && state.trash && state.trash.bytes) || 0
+      // 已归档的会话：官方只把它从侧边栏藏起来，数据仍在本机（exists 由服务端确认）。
+      const archived = (state && state.archived && state.archived.items) || []
+      const archivedCount = (state && state.archived && state.archived.count) || 0
 
       const onDelete = useCallback((row) => {
         setAcked(false)
@@ -1025,6 +1078,31 @@ window.__ModuleLoader__.load({
             ),
       )
 
+      const archivedGroup = el(
+        Group,
+        {
+          key: 'archived',
+          title: t('archivedTitle'),
+          count: archivedCount,
+          meta: t('archivedMeta'),
+        },
+        archived.length === 0
+          ? el(Empty, { key: 'empty', title: t('archivedEmptyTitle'), body: t('archivedEmptyBody') })
+          : el(
+              'ul',
+              { className: css.groupBody },
+              archived.map((entry) =>
+                el(ArchivedCard, {
+                  key: entry.sessionId,
+                  entry,
+                  busy,
+                  onUnarchive: (item) =>
+                    void run('unarchive', { sessionIds: [item.sessionId] }, (n) => t('doneUnarchived', { n })),
+                }),
+              ),
+            ),
+      )
+
       const sessionsGroup = el(
         Group,
         {
@@ -1144,6 +1222,7 @@ window.__ModuleLoader__.load({
         { className: css.section },
         header,
         banner,
+        archivedGroup,
         trashGroup,
         sessionsGroup,
         el('div', { className: css.intro }, t('needReload')),
