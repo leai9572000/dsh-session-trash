@@ -6,10 +6,13 @@
 // 只用 React.createElement，不引入任何外部资源，也不访问任何外部域名：
 // 所有请求都是本机同源相对路径 /__dsh-session-trash/*。
 //
-// 界面位置：设置 → 「会话与回收站」（settings.section，官方支持的入口）。
+// 界面位置：
+//   - 设置 → 「会话与回收站」（settings.section）；
+//   - 会话行「⋯」菜单里的「删除到回收站」「彻底删除」（contextMenus 官方接口）；
+//   - 前者弹出的确认框挂在 shell.overlay（root 级浮层）。
 // 视觉规范对齐内置设置页：卡片分组 + 官方 Button/Modal/Tooltip/StateDot，
 // 颜色只取 --dsw-* 设计变量，跟随主题与明暗切换。
-// 不往侧栏会话行菜单里注入 DOM —— 那是官方 API 的缺口，靠 MutationObserver 打补丁既脆又危险。
+// 菜单项走 ctx.contextMenus / contextMenu.icon 官方插槽，不做 DOM 注入。
 
 window.__ModuleLoader__.load({
   id: 'dsh-session-trash',
@@ -70,15 +73,22 @@ window.__ModuleLoader__.load({
         untitled: '未命名会话',
         untitledTrash: '已删除的会话',
         flagRunning: '运行中',
-        flagOpen: '打开中',
+        flagCurrent: '当前对话',
         flagOk: '可删除',
         flagBroken: '条目异常',
         blockedRunning: '会话正在运行，先停止再删除。',
-        blockedOpen: '会话正在浏览器中打开，先关闭再删除。',
+        blockedCurrent: '当前对话，先切换到别的对话再删除。',
         delete: '删除到回收站',
         restore: '恢复',
         emptyTrash: '清空回收站',
         purge: '彻底删除',
+        menuBlockedRunning: '运行中，先停止',
+        menuBlockedCurrent: '当前对话，先切换',
+        blockedHostRestart: '这个会话还在旧版 DSH 宿主的内存里，请重启 DSH 后再删除。',
+        menuBlockedHostRestart: '需重启 DSH 后可删',
+        menuActionFailed: '操作失败，请重试',
+        confirmPurgeSessionDesc: '把这个会话从磁盘上永久删除，无法恢复，也不会进入回收站。',
+        purgeSessionPartial: '已移入回收站，但彻底删除失败：{error}。可到设置 → 会话与回收站中重试。',
         days: '{n} 天',
         daysLeft: '{n} 天后删除',
         expiring: '即将过期',
@@ -142,15 +152,22 @@ window.__ModuleLoader__.load({
         untitled: 'Untitled session',
         untitledTrash: 'Deleted session',
         flagRunning: 'running',
-        flagOpen: 'open',
+        flagCurrent: 'current',
         flagOk: 'deletable',
         flagBroken: 'broken entry',
         blockedRunning: 'The session is running — stop it before deleting.',
-        blockedOpen: 'The session is open in the browser — close it before deleting.',
+        blockedCurrent: 'This is the current conversation — switch to another conversation before deleting.',
         delete: 'Move to trash',
         restore: 'Restore',
         emptyTrash: 'Empty trash',
         purge: 'Delete forever',
+        menuBlockedRunning: 'running — stop first',
+        menuBlockedCurrent: 'current conversation — switch first',
+        blockedHostRestart: 'This session is still held by the old DSH host process. Restart DSH before deleting it.',
+        menuBlockedHostRestart: 'restart DSH to delete',
+        menuActionFailed: 'Operation failed. Try again.',
+        confirmPurgeSessionDesc: 'Permanently remove this session from disk. It cannot be undone and does not go to the trash.',
+        purgeSessionPartial: 'Moved to trash, but permanent deletion failed: {error}. Retry from Settings → Sessions & Trash.',
         days: '{n} d',
         daysLeft: 'removed in {n} d',
         expiring: 'expiring soon',
@@ -262,6 +279,7 @@ window.__ModuleLoader__.load({
       confirmTarget: 'st-confirmTarget',
       confirmTargetTitle: 'st-confirmTargetTitle',
       confirmTargetMeta: 'st-confirmTargetMeta',
+      confirmError: 'st-confirmError',
     }
 
     const STYLES = `
@@ -555,6 +573,12 @@ window.__ModuleLoader__.load({
   line-height: 17px;
   overflow-wrap: anywhere;
 }
+.${css.confirmError} {
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12.5px;
+  line-height: 19px;
+  white-space: pre-wrap;
+}
 @media (prefers-reduced-motion: reduce) {
   .${css.card} { transition: none; }
 }
@@ -618,12 +642,41 @@ window.__ModuleLoader__.load({
       return React.createElement(tag, props, ...children)
     }
 
+    // --- 会话行菜单的确认框状态 ---------------------------------------------------
+    //
+    // contextMenus 的 run 回调在 React 之外，所以用一个很小的外部 store
+    // 把「要确认哪个会话」交给挂在 shell.overlay 的 React 组件。不引入依赖。
+
+    let hostSupportsLiveDelete = false
+    let confirmRequest = null
+    let confirmSeq = 0
+    const confirmListeners = new Set()
+
+    function setConfirmRequest(next) {
+      confirmRequest = next
+      for (const listener of [...confirmListeners]) {
+        try {
+          listener()
+        } catch {
+          /* 单个订阅者出错不影响其他 */
+        }
+      }
+    }
+
+    function subscribeConfirm(listener) {
+      confirmListeners.add(listener)
+      return () => {
+        confirmListeners.delete(listener)
+      }
+    }
+
     // --- 与本机端点通信（只有相对路径）--------------------------------------------
 
     async function fetchState() {
       const response = await fetch(`${ROUTE}/state`, { headers: { accept: 'application/json' } })
       const data = await response.json().catch(() => ({}))
       if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      hostSupportsLiveDelete = data.supportsLiveDelete === true
       return data
     }
 
@@ -640,15 +693,15 @@ window.__ModuleLoader__.load({
 
     // --- 卡片小组件 ---------------------------------------------------------------
 
-    /** 状态徽标：运行中 / 打开中 / 可删除。 */
+    /** 状态徽标：运行中 / 当前对话。 */
     function Flags(props) {
       const { row } = props
       const chips = []
       if (row.running) {
         chips.push(el('span', { key: 'run', className: `${css.chip} ${css.chipRunning}` }, t('flagRunning')))
       }
-      if (row.open) {
-        chips.push(el('span', { key: 'open', className: `${css.chip} ${css.chipOpen}` }, t('flagOpen')))
+      if (isCurrentSession(row.sessionId)) {
+        chips.push(el('span', { key: 'current', className: `${css.chip} ${css.chipOpen}` }, t('flagCurrent')))
       }
       if (!chips.length) return null
       return el('div', { className: css.chips }, chips)
@@ -716,10 +769,28 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 这一行现在能不能删。
+     *
+     * - running 仍阻止；
+     * - 主视图正在显示的会话（mainView 引用 > 0）阻止；
+     * - 只是被 DSH「最近访问」留在宿主内存里的（宿主 state 里的 open，blockReason
+     *   现在不会再是 open）不阻止：DSH 会把打开过的会话长期留在内存里，用
+     *   sessions.get 当「打开中」会让用户一聊完就永远删不掉。
+     */
+    function sessionBlockReason(row) {
+      if (row.blockReason === 'running' || row.running === true) return 'running'
+      if (isCurrentSession(row.sessionId)) return 'current'
+      if (row.blockReason === 'open') return hostSupportsLiveDelete ? null : 'open'
+      return row.blockReason || null
+    }
+
     /** 删除被阻止的原因文案；供按钮 tooltip 使用。 */
-    function blockReasonLabel(row) {
-      if (row.blockReason === 'running') return t('blockedRunning')
-      if (row.blockReason === 'open') return t('blockedOpen')
+    function blockReasonLabel(reason) {
+      if (reason === 'running') return t('blockedRunning')
+      if (reason === 'current') return t('blockedCurrent')
+      // 旧宿主进程（新客户端已刷页、宿主还没重启）还没有 allowLive 支持。
+      if (reason === 'open') return t('blockedHostRestart')
       return null
     }
 
@@ -762,8 +833,9 @@ window.__ModuleLoader__.load({
     /** 会话条目卡片：标题 + 元信息 + 状态徽标 + 删除按钮（被阻止时用 tooltip 说明原因）。 */
     function SessionCard(props) {
       const { row, busy, onDelete } = props
-      const blocked = !row.deletable
-      const reason = blockReasonLabel(row) || t('blockedOpen')
+      const blockReason = sessionBlockReason(row)
+      const blocked = blockReason !== null
+      const reason = blockReasonLabel(blockReason) || t('blockedCurrent')
       const button = el(
         Button,
         {
@@ -825,6 +897,202 @@ window.__ModuleLoader__.load({
         el('div', { className: css.emptyTitle }, props.title),
         props.body ? el('div', { className: css.emptyBody }, props.body) : null,
       )
+    }
+
+    // --- 会话行菜单的确认框 --------------------------------------------------------
+
+    /** 挂在 shell.overlay 的宿主：只在菜单触发的确认请求存在时渲染。 */
+    function ConfirmHost() {
+      const [request, setRequest] = useState(confirmRequest)
+      useEffect(() => {
+        const sync = () => setRequest(confirmRequest)
+        sync()
+        return subscribeConfirm(sync)
+      }, [])
+      if (!request) return null
+      return el(ConfirmSessionDialog, { key: request.id, request })
+    }
+
+    /** 取 /delete、/purge 这类批量端点的第一条结果；失败则抛出宿主给的错误文案。 */
+    function firstOkResult(data) {
+      const results = data && Array.isArray(data.results) ? data.results : []
+      const first = results[0]
+      if (!first) throw new Error(t('menuActionFailed'))
+      if (first.ok === false) throw new Error(first.error || t('menuActionFailed'))
+      return first
+    }
+
+    /**
+     * 会话行菜单触发的二次确认。
+     *
+     * 「彻底删除」= 先走 /delete 进回收站（可回滚的同一套校验与记账清理），
+     * 紧接着用返回的 trashId 调 /purge，把它从磁盘上永久删掉；没有另开新端点。
+     * 对「已加载、非当前」的会话，/delete 会先 flush，移走目录后再从宿主
+     * Session store 解绑（需要宿主端新版代码，改了宿主后要重启 DSH）。
+     */
+    function ConfirmSessionDialog(props) {
+      const { request } = props
+      const [acked, setAcked] = useState(false)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      // 若 /delete 成功而 /purge 失败，记下 trashId，下次确认直接重试清除。
+      const [pendingTrashId, setPendingTrashId] = useState(null)
+      const isDelete = request.kind === 'delete'
+
+      const close = () => {
+        if (!busy) setConfirmRequest(null)
+      }
+
+      const confirm = async () => {
+        if (!acked || busy) return
+        if (isCurrentSession(request.sessionId)) {
+          setError(t('blockedCurrent'))
+          return
+        }
+        setBusy(true)
+        setError(null)
+        let trashId = pendingTrashId
+        try {
+          if (isDelete || trashId === null) {
+            const deleted = await postAction('delete', { sessionIds: [request.sessionId], allowLive: true })
+            const moved = firstOkResult(deleted)
+            if (!isDelete) {
+              trashId = moved.trashId || null
+              if (trashId === null) throw new Error(t('menuActionFailed'))
+              setPendingTrashId(trashId)
+            }
+          }
+          if (!isDelete) {
+            const purged = await postAction('purge', { trashIds: [trashId] })
+            firstOkResult(purged)
+          }
+          setConfirmRequest(null)
+          if (contextMenuService) {
+            contextMenuService.notify(t(isDelete ? 'doneDeleted' : 'donePurged', { n: 1 }), true)
+          }
+          await refreshSessionList()
+        } catch (reason) {
+          const message = reason && reason.message ? reason.message : String(reason)
+          setError(trashId ? t('purgeSessionPartial', { error: message }) : message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return el(
+        Modal,
+        {
+          open: true,
+          onClose: close,
+          title: isDelete ? t('confirmDeleteTitle') : t('confirmPurgeTitle'),
+          closeLabel: t('cancel'),
+          description: isDelete
+            ? t('confirmDeleteDesc', { n: 1, days: request.retentionDays || 15 })
+            : t('confirmPurgeSessionDesc'),
+          footer: [
+            el(
+              Button,
+              { key: 'cancel', variant: 'outline', disabled: busy, onClick: close },
+              t('cancel'),
+            ),
+            el(
+              Button,
+              {
+                key: 'confirm',
+                variant: 'primary',
+                disabled: busy || !acked,
+                onClick: () => void confirm(),
+              },
+              busy ? t('busy') : t('confirm'),
+            ),
+          ],
+        },
+        [
+          el(
+            'div',
+            { key: 'target', className: css.confirmTarget },
+            el('div', { className: css.confirmTargetTitle }, request.title),
+            el('div', { className: css.confirmTargetMeta }, request.sessionId),
+          ),
+          el(
+            'label',
+            { key: 'ack', className: css.ack },
+            el('input', {
+              type: 'checkbox',
+              className: css.ackBox,
+              checked: acked,
+              disabled: busy,
+              onChange: (event) => setAcked(event.target.checked),
+            }),
+            el('span', { className: css.ackText }, isDelete ? t('ackDelete') : t('ackPurge')),
+          ),
+          error
+            ? el('div', { key: 'error', className: css.confirmError, role: 'alert' }, t('error', { error }))
+            : null,
+        ],
+      )
+    }
+
+    /** 会话行「⋯」菜单的数据贡献（contextMenus 官方接口）。 */
+    function sessionMenuContribution() {
+      return {
+        id: 'session-trash.session',
+        target: 'session',
+        order: 700,
+        observe: () => (localeService ? [localeService] : []),
+        resolve: async (target, signal) => {
+          let state
+          try {
+            state = await fetchState()
+          } catch {
+            return []
+          }
+          if (signal && signal.aborted) return []
+          const rows = state && state.sessions && Array.isArray(state.sessions.items) ? state.sessions.items : []
+          const row = rows.find((item) => item.sessionId === target.sessionId)
+          if (!row) return []
+          const reason = sessionBlockReason(row)
+          const blocked = reason !== null
+          const label = (base) => {
+            if (reason === 'running') return `${base} — ${t('menuBlockedRunning')}`
+            if (reason === 'current') return `${base} — ${t('menuBlockedCurrent')}`
+            // 旧宿主进程还没重启：提示一下，而不是让点击后 409。
+            if (reason === 'open') return `${base} — ${t('menuBlockedHostRestart')}`
+            return base
+          }
+          const retentionDays = typeof state.retentionDays === 'number' ? state.retentionDays : 15
+          const title = row.title || target.displayTitle || t('untitled')
+          const openConfirm = (kind) => () => {
+            setConfirmRequest({
+              id: ++confirmSeq,
+              kind,
+              sessionId: target.sessionId,
+              title,
+              retentionDays,
+            })
+          }
+          return [
+            {
+              id: 'sessionTrashDelete',
+              label: label(t('delete')),
+              icon: { key: 'session-trash.delete' },
+              disabled: blocked,
+              afterContent: true,
+              separatorBefore: true,
+              run: openConfirm('delete'),
+            },
+            {
+              id: 'sessionTrashPurge',
+              label: label(t('purge')),
+              icon: { key: 'session-trash.purge' },
+              disabled: blocked,
+              danger: true,
+              afterContent: true,
+              run: openConfirm('purge'),
+            },
+          ]
+        },
+      }
     }
 
     // --- 设置页面板 ----------------------------------------------------------------
@@ -897,14 +1165,7 @@ window.__ModuleLoader__.load({
         void load()
       }, [load])
 
-      const refreshSessions = useCallback(async () => {
-        try {
-          const sessions = rootSessions
-          if (sessions && typeof sessions.refresh === 'function') await sessions.refresh()
-        } catch {
-          /* 尽力而为 */
-        }
-      }, [])
+      const refreshSessions = useCallback(() => refreshSessionList(), [])
 
       const run = useCallback(
         async (action, payload, onDone) => {
@@ -935,6 +1196,8 @@ window.__ModuleLoader__.load({
       const sessions = (state && state.sessions && state.sessions.items) || []
       const trash = (state && state.trash && state.trash.items) || []
       const rows = useMemo(() => sessions.slice(0, 200), [sessions])
+      // 宿主现在只按 running 标 deletable；当前主视图的会话由这里再剔除。
+      const deletableCount = sessions.reduce((count, row) => count + (sessionBlockReason(row) === null ? 1 : 0), 0)
       // 回收站的计数与体积以服务端返回的汇总为准（本地 items 可能被截断）。
       const trashCount = (state && state.trash && state.trash.count) || 0
       const trashBytes = (state && state.trash && state.trash.bytes) || 0
@@ -976,7 +1239,7 @@ window.__ModuleLoader__.load({
       const confirm = useCallback(() => {
         if (!pending || !acked) return
         if (pending.kind === 'delete') {
-          void run('delete', { sessionIds: pending.ids }, (n) => t('doneDeleted', { n }))
+          void run('delete', { sessionIds: pending.ids, allowLive: true }, (n) => t('doneDeleted', { n }))
         } else if (pending.kind === 'empty') {
           // 不传 id：服务端重新读目录，清空此刻磁盘上的全部条目。
           void run('empty', {}, (n) => t('doneEmptied', { n }))
@@ -1109,7 +1372,7 @@ window.__ModuleLoader__.load({
           key: 'sessions',
           title: t('sessionsTitle'),
           count: state ? state.sessions.total : 0,
-          meta: state ? t('deletableHint', { n: state.sessions.deletable }) : null,
+          meta: state ? t('deletableHint', { n: deletableCount }) : null,
           actions: [
             el(
               Button,
@@ -1233,6 +1496,36 @@ window.__ModuleLoader__.load({
     // --- 插件入口 ------------------------------------------------------------------
 
     let rootSessions = null
+    let contextMenuService = null
+
+    /** 删除成功后让侧边栏会话列表重新拉一次宿主数据。 */
+    async function refreshSessionList() {
+      try {
+        const sessions = rootSessions
+        if (sessions && typeof sessions.refresh === 'function') await sessions.refresh()
+      } catch {
+        /* 尽力而为 */
+      }
+    }
+
+    /**
+     * 这个会话是不是当前主视图正在显示的对话？
+     *
+     * 不能用宿主 sessions.get() 判断——DSH 的「最近访问」会把打开过的会话一直
+     * 留在宿主内存里（引用计数来源是 mainView 之外的 recentViews）。官方会话
+     * 列表状态里的 retainedBy.mainView 才是真正的当前主视图。
+     */
+    function isCurrentSession(sessionId) {
+      try {
+        const list = rootSessions && rootSessions.list
+        const snapshot = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
+        const row = snapshot && snapshot.byId ? snapshot.byId[sessionId] : null
+        const retained = row && row.retainedBy
+        return !!(retained && (retained.mainView || 0) > 0)
+      } catch {
+        return false
+      }
+    }
 
     function apply(ctx) {
       // 只声明必需要的 slots；其余服务用 ctx.get / ctx.inject 惰性获取，
@@ -1264,6 +1557,50 @@ window.__ModuleLoader__.load({
           }
         })
       }
+
+      // 会话行「⋯」菜单：走官方 contextMenus 数据接口，不做 DOM 注入。
+      const contextMenus = ctx.get('contextMenus')
+      if (contextMenus) {
+        contextMenuService = contextMenus
+        ctx.effect(() => contextMenus.register(sessionMenuContribution()), 'session-trash: 会话行菜单')
+      } else {
+        ctx.inject(['contextMenus'], (sub) => {
+          const menus = sub && sub.contextMenus
+          if (!menus) return
+          contextMenuService = menus
+          if (typeof sub.effect === 'function') {
+            sub.effect(() => menus.register(sessionMenuContribution()), 'session-trash: 会话行菜单')
+          } else {
+            menus.register(sessionMenuContribution())
+          }
+        })
+      }
+
+      ctx.slots.inject('contextMenu.icon', () =>
+        ctx.slots.register(
+          { name: 'contextMenu.icon', key: 'session-trash.delete' },
+          function SessionTrashDeleteIcon() {
+            return IconTrashOutline16 ? el(IconTrashOutline16, { size: 14 }) : null
+          },
+        ),
+      )
+      ctx.slots.inject('contextMenu.icon', () =>
+        ctx.slots.register(
+          { name: 'contextMenu.icon', key: 'session-trash.purge' },
+          function SessionTrashPurgeIcon() {
+            return IconWarningOutline16 ? el(IconWarningOutline16, { size: 14 }) : null
+          },
+        ),
+      )
+
+      // 菜单触发的确认框挂在 root 级浮层上，设置页不渲染时也能弹。
+      ctx.slots.inject('shell.overlay', () => {
+        const dispose = ctx.slots.register(
+          { name: 'shell.overlay', id: 'session-trash.confirm' },
+          ConfirmHost,
+        )
+        return dispose
+      })
 
       ctx.slots.inject('settings.section', () => {
         const dispose = ctx.slots.register(

@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-trash",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local-only session trash for DeepSeek Harness: delete a session into an on-disk recycle bin under ~/.dsh/session-trash, restore it, purge it, or let it expire automatically after 15 days. Zero dependencies, zero network calls.",
   "type": "module",
   "license": "MIT",
@@ -26,7 +26,8 @@
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
-      "platform": "web"
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-context-menu"]
     }
   }
 }

@@ -4,7 +4,7 @@
 //
 // 提供的本机端点（只有相对路径，浏览器同源访问，不涉及任何外部域名）：
 //   GET  /__dsh-session-trash/state    列出会话 + 回收站内容
-//   POST /__dsh-session-trash/delete   { sessionIds: [...] }  会话 → 回收站
+//   POST /__dsh-session-trash/delete   { sessionIds: [...], allowLive? }  会话 → 回收站
 //   POST /__dsh-session-trash/restore  { trashIds: [...] }    回收站 → 原位
 //   POST /__dsh-session-trash/purge    { trashIds: [...] }    彻底删除
 //   POST /__dsh-session-trash/empty    清空回收站（以服务端当下内容为准）
@@ -12,9 +12,14 @@
 //   POST /__dsh-session-trash/unarchive { sessionIds: [...] }  已归档的会话 → 恢复显示
 //
 // 删除步骤（顺序是刻意的，和官方存储服务保持内存/磁盘一致）：
-//   1. 拒绝运行中（agents.status === 'running'）与当前已打开（sessions.get）的会话；
-//   2. 把会话目录整体 rename 进回收站（不是 rm），保持可恢复；
-//   3. 确认原目录已消失后，再清理投影缓存行与工作区记账（sessionIds / archivedSessionIds）。
+//   1. 拒绝运行中（agents.status === 'running'）的会话；
+//   2. 空闲但加载过（sessions.get）的会话，只有在调用方显式带 allowLive 时才继续：
+//      先 flush，再在移走目录后从宿主 Session store 里 detach（发出正常的
+//      session/disposed）。DSH 会把最近访问的会话一直留在内存里，只看
+//      sessions.get 会把「打开过、但早已不是当前对话」的会话也永远判成打开中；
+//      客户端会在这之前确认它确实不是当前主视图，当前对话仍然不给删；
+//   3. 把会话目录整体 rename 进回收站（不是 rm），保持可恢复；
+//   4. 确认原目录已消失后，再清理投影缓存行与工作区记账（sessionIds / archivedSessionIds）。
 //
 // 全程只用 node 内置模块，不引入任何第三方依赖，也不发起任何网络请求。
 
@@ -264,7 +269,10 @@ async function listSessions(ctx) {
     }
   }
 
-  // 4) 运行中 / 已在本进程打开（这两类都不允许删除）
+  // 4) 运行中 / 是否还在宿主 Session store 里（row.open 只表示内存里还有实例）。
+  //    只有 running 才阻止删除；DSH 会把最近访问的会话长期留在内存里，所以
+  //    open 不能当「当前对话」用。当前主视图由客户端根据 mainView 引用判断，
+  //    并会在调用删除前确认不是当前对话。
   const agents = ctx.get('agents')
   const sessions = ctx.get('sessions')
   for (const row of rows.values()) {
@@ -283,12 +291,8 @@ async function listSessions(ctx) {
         /* ignore */
       }
     }
-    row.deletable = !row.running && !row.open
-    row.blockReason = row.running
-      ? 'running'
-      : row.open
-        ? 'open'
-        : null
+    row.deletable = !row.running
+    row.blockReason = row.running ? 'running' : null
   }
 
   return [...rows.values()].sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
@@ -410,7 +414,7 @@ function trashIdFor(sessionId) {
   return `${stamp}-${sessionId}`
 }
 
-async function deleteToTrash(ctx, sessionId) {
+async function deleteToTrash(ctx, sessionId, options = {}) {
   if (!SESSION_ID_RE.test(sessionId)) throw new TrashError(`非法的会话 id: ${sessionId}`, 400)
 
   const agents = ctx.get('agents')
@@ -420,11 +424,32 @@ async function deleteToTrash(ctx, sessionId) {
       throw new TrashError('该会话正在运行，请先停止它再删除', 409)
     }
   }
+
+  // 会话可能只是「之前打开过」而被 DSH 留在宿主内存里（最近访问会保留实例）。
+  // 只要调用方已经确认它不是当前主视图，就允许删除：先 flush，移走目录后再
+  // 从 Session store 解绑（触发 session/disposed，让写句柄关闭、列表同步移除）。
+  let liveEntries = []
   const sessions = ctx.get('sessions')
   if (sessions && typeof sessions.get === 'function') {
-    const live = sessionIdVariants(sessionId).some((variant) => sessions.get(variant) !== undefined)
-    if (live) {
-      throw new TrashError('该会话当前处于打开状态，请先切换到其他会话再删除（避免宿主把日志回写回来）', 409)
+    const liveIds = sessionIdVariants(sessionId).filter((variant) => sessions.get(variant) !== undefined)
+    if (liveIds.length > 0) {
+      if (options.allowLive !== true) {
+        throw new TrashError('该会话还在宿主内存里，请刷新页面后从会话「⋯」菜单删除', 409)
+      }
+      const store = sessions.store
+      if (!store || typeof store.get !== 'function') {
+        throw new TrashError('当前 DSH 版本不支持在会话仍加载时安全删除，请重启 DSH 后再试', 409)
+      }
+      liveEntries = liveIds.map((variant) => store.get(variant))
+      if (liveEntries.some((entry) => entry === undefined || typeof entry.detach !== 'function')) {
+        throw new TrashError('当前 DSH 版本的会话存储结构已变化，无法安全解绑该会话，请重启 DSH 后再试', 409)
+      }
+      // 先把还没落盘的事件刷完；随后的 detach 会触发 session/disposed → 写句柄关闭。
+      try {
+        for (const variant of liveIds) await sessions.flush(sessions.get(variant))
+      } catch (error) {
+        throw new TrashError(`无法先保存该会话的最新数据：${error && error.message ? error.message : String(error)}`, 500)
+      }
     }
   }
 
@@ -485,7 +510,15 @@ async function deleteToTrash(ctx, sessionId) {
   fs.writeFileSync(path.join(entryDir, 'entry.json'), JSON.stringify(meta, null, 2), 'utf8')
 
   const stripped = await stripStorageAccounting(ctx, sessionId)
-  log(ctx, `[session-trash] 已移入回收站: ${sessionId} -> ${trashId}`)
+
+  // 目录已经移走，再解绑宿主内存里那一份：session/disposed 会通知列表移除，
+  // 并让持久化写句柄关闭。即使句柄里还有缓冲事件，原目录已不在，写不回原处。
+  if (liveEntries.length > 0) {
+    for (const entry of liveEntries) entry.detach()
+    log(ctx, `[session-trash] 已解绑仍加载在内存中的会话并移入回收站: ${sessionId}`)
+  } else {
+    log(ctx, `[session-trash] 已移入回收站: ${sessionId} -> ${trashId}`)
+  }
   return { trashId, sessionId, title: meta.title, dirs: moved.length, projRemoved: stripped.projRemoved, workspaceRemoved: stripped.workspaceRemoved }
 }
 
@@ -668,6 +701,8 @@ export function apply(ctx) {
       const archived = await readArchived(ctx, sessions)
       sendJson(res, 200, {
         ok: true,
+        // 新客户端看到它才敢对「已加载但非当前」的会话发 allowLive。
+        supportsLiveDelete: true,
         retentionDays: RETENTION_DAYS,
         sweepIntervalHours: SWEEP_INTERVAL_MS / 3600000,
         trashRoot: trashRoot(),
@@ -729,10 +764,11 @@ export function apply(ctx) {
       handler: makePost(async (args) => {
         const ids = Array.isArray(args.sessionIds) ? args.sessionIds.map(String) : []
         if (ids.length === 0) throw new TrashError('缺少 sessionIds', 400)
+        const allowLive = args.allowLive === true
         const results = []
         for (const id of ids) {
           try {
-            results.push({ sessionId: id, ok: true, ...(await deleteToTrash(ctx, id)) })
+            results.push({ sessionId: id, ok: true, ...(await deleteToTrash(ctx, id, { allowLive })) })
           } catch (error) {
             results.push({ sessionId: id, ok: false, error: error && error.message ? error.message : String(error) })
           }

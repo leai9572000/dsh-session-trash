@@ -13,10 +13,22 @@ DSH 原生的删除是直接移除会话目录，误删无法找回。这个插�
 
 ## 界面位置
 
-**设置 → 「会话与回收站」**（`settings.section`，官方支持的插槽）。
-不往侧栏会话行菜单里注入 DOM——那是官方 API 的缺口，靠 `MutationObserver` 打补丁既脆又危险。
+两处入口：
 
-### 界面长什么样
+- **会话行「⋯」菜单**：每个会话行的更多菜单底部新增「删除到回收站」与「彻底删除」；
+- **设置 → 「会话与回收站」**（`settings.section`）：集中管理回收站、已归档会话与会话列表。
+
+菜单项走官方 `contextMenus` 数据接口（`session` 目标）和 `contextMenu.icon` 图标插槽，
+不做 DOM 注入，也不需要 `MutationObserver`。运行中或当前主视图正在显示的会话会被禁用并写明原因；
+只是「最近访问过」而仍被 DSH 留在内存里的会话可以正常删除。
+选中任一项都会弹官方 `Modal` 二次确认，确认成功后刷新侧边栏会话列表。
+
+「彻底删除」不新开宿主端点：客户端先调 `/delete` 把会话移入回收站，再用返回的
+`trashId` 调 `/purge` 立即清掉。它沿用同一套运行中 / 当前对话校验与记账清理；
+如果第二步失败，确认框会保留并提示「已移入回收站，但彻底删除失败」，再次确认只会重试
+`/purge`。
+
+### 设置页长什么样
 
 设置页里是一屏卡片式面板，视觉规范对齐 DSH 内置设置页：
 
@@ -39,7 +51,7 @@ DSH 原生的删除是直接移除会话目录，误删无法找回。这个插�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/__dsh-session-trash/state` | 列出会话 + 回收站内容 |
-| POST | `/__dsh-session-trash/delete` | `{ sessionIds: [...] }` 会话 → 回收站 |
+| POST | `/__dsh-session-trash/delete` | `{ sessionIds: [...], allowLive?: true }` 会话 → 回收站（非当前对话的空闲、已加载会话需要 `allowLive`） |
 | POST | `/__dsh-session-trash/restore` | `{ trashIds: [...] }` 回收站 → 原位 |
 | POST | `/__dsh-session-trash/purge` | `{ trashIds: [...] }` 彻底删除 |
 | POST | `/__dsh-session-trash/empty` | 清空回收站（服务端重新读目录，删掉此刻存在的全部条目） |
@@ -50,9 +62,24 @@ DSH 原生的删除是直接移除会话目录，误删无法找回。这个插�
 
 顺序是刻意设计的，用来和官方存储服务保持内存/磁盘一致：
 
-1. 拒绝运行中（`agents.status === 'running'`）与当前已打开（`sessions.get`）的会话；
-2. 把会话目录整体 `rename` 进回收站（**不是** `rm`），保持可恢复；
-3. 确认原目录已消失后，再清理投影缓存行与工作区记账（`sessionIds` / `archivedSessionIds`）。
+1. 拒绝运行中（`agents.status === 'running'`）的会话；
+2. 当前主视图正在显示的会话也会禁用——客户端用 `sessions.list` 里的 `retainedBy.mainView` 判断，
+   不再用宿主的 `sessions.get(id) !== undefined`；
+3. 对空闲、但仍加载在宿主内存里的非当前会话，客户端带 `allowLive: true` 调 `/delete`：
+   宿主先 `sessions.flush()`，把会话目录整体 `rename` 进回收站（**不是** `rm`），
+   再从 Session store 解绑（触发正常的 `session/disposed`，关闭写句柄并让会话列表移除它）；
+4. 确认原目录已消失后，再清理投影缓存行与工作区记账（`sessionIds` / `archivedSessionIds`）。
+
+### 为什么“打开过”的会话曾经也删不掉
+
+旧实现把 `sessions.get(id) !== undefined` 当作“当前已打开”并拒绝删除。DSH 为了切回最近会话时
+不用重新加载历史，会把最近访问过的会话一直保留在宿主 Session store 里（`recentViews` 引用）；
+这和当前主视图的 `mainView` 引用是两回事。于是「曾经打开过、现在没在干活、也不是当前对话」
+的会话也永远被判成打开中，菜单和设置页都会禁用删除。
+
+现在宿主只把 `running` 当作阻止原因，是不是当前对话由客户端用 `retainedBy.mainView` 判断。
+对空闲但还在内存里的会话，删除时显式带 `allowLive: true`，宿主会在移走目录后把它从
+Session store 解绑；列表立即移除，写句柄也随之关闭，不会把日志写回原目录。
 
 ## 归档与取消归档
 

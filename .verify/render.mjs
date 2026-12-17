@@ -279,7 +279,7 @@ else ok('三个分组：已归档在前、回收站居中、会话在后')
 const need = [
   '会话与回收站', '清理过期条目', '刷新',
   '旧会话', '12 天后删除', '即将过期',
-  '改造回收站 UI', '未命名会话', '运行中', '打开中',
+  '改造回收站 UI', '未命名会话', '运行中',
   'plugins', 'demo', '可删除 2 个', '2.0 KB',
   '已归档的会话', '被归档的会话', '恢复显示', '本机已无此会话的数据',
 ]
@@ -411,6 +411,156 @@ else ok(`${used.size} 个用到的类全部有定义`)
   if (fallbackText.includes('面板渲染失败')) ok('渲染抛错时错误边界降级为自己的提示，不拖垮设置面板')
   else if (fallbackText !== '') fail('渲染抛错时错误边界没有降级')
 }
+
+// --- 12) 会话行「⋯」菜单：contextMenus 贡献 + 全局确认框 ---------------------------
+{
+  const contribs = []
+  const notes = []
+  const menusStub = {
+    register: (c) => { contribs.push(c); return () => {} },
+    notify: (...args) => notes.push(args),
+  }
+  let overlayComp = null
+  let currentOk = false
+  const sessionsStub = {
+    list: {
+      getSnapshot: () => ({
+        byId: {
+          'session-ok': { retainedBy: { mainView: currentOk ? 1 : 0 } },
+          'session-run': { retainedBy: { mainView: 0 } },
+        },
+      }),
+      subscribe: () => () => {},
+    },
+    refresh: async () => {},
+  }
+  mod.apply({
+    get: (name) => (name === 'contextMenus' ? menusStub : name === 'sessions' ? sessionsStub : undefined),
+    inject: () => {},
+    effect: (fn) => { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    slots: {
+      inject: (name, fn) => { if (name === 'shell.overlay') fn() },
+      register: (opts, comp) => {
+        if (opts.name === 'shell.overlay') overlayComp = comp
+        return () => {}
+      },
+    },
+  })
+  if (contribs.length !== 1) fail(`contextMenus 贡献应为 1 个，实际 ${contribs.length}`)
+  else ok('contextMenus 贡献已通过官方接口注册')
+  const contrib = contribs[0] || {}
+  if (contrib.target !== 'session' || contrib.order !== 700) fail('菜单贡献的 target/order 不对')
+  else ok(`菜单贡献 target=${contrib.target} order=${contrib.order}`)
+  if (!overlayComp) fail('没有注册 shell.overlay 确认框宿主')
+  else ok('shell.overlay 确认框宿主已注册')
+
+  state.sessions.items = [
+    { sessionId: 'session-ok', title: '可删会话', workspaceTitle: 'demo', createdAt: 1, updatedAt: 2, running: false, open: false, deletable: true, blockReason: null },
+    { sessionId: 'session-run', title: '运行中的会话', workspaceTitle: 'demo', createdAt: 1, updatedAt: 2, running: true, open: false, deletable: false, blockReason: 'running' },
+  ]
+  state.sessions.total = 2
+  state.sessions.deletable = 1
+
+  const sig = new AbortController().signal
+  const aok = await contrib.resolve({ sessionId: 'session-ok', displayTitle: '可删会话' }, sig)
+  if (!Array.isArray(aok) || aok.length !== 2) fail(`可删会话应返回 2 个菜单项，实际 ${aok && aok.length}`)
+  else if (aok[0].label !== '删除到回收站' || aok[1].label !== '彻底删除') fail(`菜单文案不对: ${aok.map((a) => a.label).join(' / ')}`)
+  else if (aok[0].disabled || aok[1].disabled) fail('可删会话的菜单项不应禁用')
+  else if (!aok[0].afterContent || !aok[1].afterContent || !aok[0].separatorBefore || !aok[1].danger) fail('菜单项位置/危险态不对')
+  else if (typeof aok[0].run !== 'function' || typeof aok[1].run !== 'function') fail('菜单项缺少 run')
+  else ok('可删会话：两个菜单项（删除到回收站 / 彻底删除）文案、危险态、run 齐备')
+
+  const arun = await contrib.resolve({ sessionId: 'session-run', displayTitle: '运行中的会话' }, sig)
+  if (!arun.length || arun.some((a) => a.disabled !== true)) fail('运行中的会话菜单项没有禁用')
+  else if (!arun.every((a) => String(a.label).includes('运行中，先停止'))) fail(`运行中禁用原因没写进 label: ${arun.map((a) => a.label).join(' / ')}`)
+  else ok('运行中的会话：两项都禁用并写明「运行中，先停止」')
+
+  // 当前主视图的会话：仍必须阻止（只有 mainView 引用才代表“当前对话”）
+  currentOk = true
+  const acur = await contrib.resolve({ sessionId: 'session-ok', displayTitle: '可删会话' }, sig)
+  if (!acur.length || acur.some((a) => a.disabled !== true)) fail('当前主视图的会话没有被禁用')
+  else if (!acur.every((a) => String(a.label).includes('当前对话'))) fail(`当前对话的禁用原因不对: ${acur.map((a) => a.label).join(' / ')}`)
+  else ok('当前主视图的会话：两项都禁用并写明「当前对话，先切换」')
+  currentOk = false
+
+  // 点删除到回收站 → 打开全局确认框
+  aok[0].run()
+  slots = []
+  const renderOverlay = () => {
+    slotIndex = 0
+    effects = []
+    created.length = 0
+    rerender = () => {}
+    const out = expand({ tag: overlayComp, props: {} })
+    const pendingEffects = effects.splice(0)
+    for (const pending of pendingEffects) pending()
+    return out
+  }
+  const overlayTree = renderOverlay()
+  let modal = allNodes(overlayTree).find((n) => isTag(n, 'Modal'))
+  if (!modal) fail('点菜单「删除到回收站」后没有弹出确认框')
+  else {
+    const mt = collectText(modal).join(' · ')
+    if (modal.props.title !== '删除会话' || !String(modal.props.description).includes('移进本机回收站') || !mt.includes('可删会话') || !mt.includes('我确认把这些会话移入回收站')) fail(`确认框文案不对: ${modal.props.title} / ${modal.props.description} / ${mt.slice(0, 120)}`)
+    else ok('点菜单项后弹出官方 Modal，展示会话标题与确认勾选')
+  }
+  let chk = modal && allNodes(modal).find((n) => n.tag === 'input' && n.props && n.props.type === 'checkbox')
+  if (!chk) fail('确认框缺少勾选框')
+  else {
+    let okBtn = allNodes(modal).filter((n) => isTag(n, 'Button')).find((b) => String(b.props.children).includes('确认'))
+    if (!okBtn) fail('确认框缺少确认按钮')
+    else if (okBtn.props.disabled !== true) fail('未勾选时确认按钮未禁用')
+    else ok('未勾选时确认按钮禁用')
+    chk.props.onChange({ target: { checked: true } })
+    const overlayTree2 = renderOverlay()
+    modal = allNodes(overlayTree2).find((n) => isTag(n, 'Modal'))
+    let okBtn2 = allNodes(modal).filter((n) => isTag(n, 'Button')).find((b) => String(b.props.children).includes('确认'))
+    if (!okBtn2 || okBtn2.props.disabled !== false) fail('勾选后确认按钮没有变为可用')
+    else ok('勾选后确认按钮可用')
+
+    const oldFetch = globalThis.fetch
+    const apiCalls = []
+    globalThis.fetch = async (url, init = {}) => {
+      const s = String(url)
+      apiCalls.push({ url: s, body: init.body ? String(init.body) : '' })
+      if (s.includes('/delete')) return { ok: true, status: 200, json: async () => ({ ok: true, results: [{ sessionId: 'session-ok', ok: true, trashId: 'trash-ok' }] }) }
+      if (s.includes('/purge')) return { ok: true, status: 200, json: async () => ({ ok: true, results: [{ ok: true, trashId: 'trash-ok', sessionId: 'session-ok' }] }) }
+      return { ok: true, status: 200, json: async () => state }
+    }
+    okBtn2.props.onClick()
+    await flush(16)
+    if (!apiCalls.some((c) => c.url.endsWith('/delete'))) fail('确认后没有请求 /delete')
+    else if (!apiCalls[0].body.includes('session-ok')) fail('确认后请求体里没有目标 sessionId')
+    else ok('确认后 POST /delete，目标 sessionId 正确')
+    if (!notes.some((n) => n[1] === true && String(n[0]).includes('已移入回收站'))) fail(`删除成功后没有成功 toast: ${JSON.stringify(notes)}`)
+    else ok('删除成功后调用 contextMenus.notify 成功提示')
+
+    // 彻底删除：再触发第二个菜单项的 run
+    apiCalls.length = 0
+    aok[1].run()
+    const overlayTree3 = renderOverlay()
+    let modal3 = allNodes(overlayTree3).find((n) => isTag(n, 'Modal'))
+    if (!modal3) fail('点「彻底删除」后没有弹出确认框')
+    else if (!String(modal3.props.description).includes('不会进入回收站')) fail('彻底删除确认框缺少「不会进入回收站」说明')
+    else ok('点「彻底删除」后弹出独立确认框（文案说明不会进入回收站）')
+    let chk3 = modal3 && allNodes(modal3).find((n) => n.tag === 'input' && n.props && n.props.type === 'checkbox')
+    chk3.props.onChange({ target: { checked: true } })
+    const overlayTree4 = renderOverlay()
+    modal3 = allNodes(overlayTree4).find((n) => isTag(n, 'Modal'))
+    const okBtn3 = allNodes(modal3).filter((n) => isTag(n, 'Button')).find((b) => String(b.props.children).includes('确认'))
+    okBtn3.props.onClick()
+    await flush(16)
+    const delCall = apiCalls.find((c) => c.url.endsWith('/delete'))
+    const purgeCall = apiCalls.find((c) => c.url.endsWith('/purge'))
+    if (!delCall || !purgeCall) fail(`彻底删除没有依次调用 /delete 和 /purge: ${JSON.stringify(apiCalls)}`)
+    else if (!purgeCall.body.includes('trash-ok')) fail('彻底删除的 /purge 没带上 /delete 返回的 trashId')
+    else ok('彻底删除依次 POST /delete → /purge，并带上返回的 trashId')
+    if (!notes.some((n) => n[1] === true && String(n[0]).includes('已彻底删除'))) fail(`彻底删除成功后没有成功 toast: ${JSON.stringify(notes)}`)
+    else ok('彻底删除成功后调用 contextMenus.notify 成功提示')
+    globalThis.fetch = oldFetch
+  }
+}
+
 
 console.log(problems.length ? `\n=== ${problems.length} 项失败 ===` : '\n=== 全部通过 ===')
 process.exitCode = problems.length ? 1 : 0
